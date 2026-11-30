@@ -288,6 +288,28 @@ func TestFilterSensitiveInformation(t *testing.T) {
 			},
 			want: "user REDACTED, key REDACTED",
 		},
+		"SubstringOfRedactionMarker": {
+			reason: "A value that is a substring of the redaction marker should not be redacted inside markers inserted for other values.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"key":    "fake-private-key",
+					"region": "A",
+				},
+				out: "key fake-private-key, region A",
+			},
+			want: "key REDACTED, region REDACTED",
+		},
+		"PrefixOfAnotherValue": {
+			reason: "A value that is a prefix of another one should not leave the rest of the longer value behind.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"user":  "fake",
+					"token": "fake-token",
+				},
+				out: "fake-token",
+			},
+			want: "REDACTED",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

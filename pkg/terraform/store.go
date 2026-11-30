@@ -340,17 +340,21 @@ func (ws *WorkspaceStore) initMetrics() {
 }
 
 func (ts Setup) filterSensitiveInformation(s string) string {
-	for _, v := range sensitiveValues(ts.Configuration) {
-		s = strings.ReplaceAll(s, v, "REDACTED")
+	values := sensitiveValues(ts.Configuration)
+	oldnew := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		oldnew = append(oldnew, v, "REDACTED")
 	}
-	return s
+	// A single pass does not scan the inserted markers again, so a value
+	// that is a substring of "REDACTED" cannot garble them.
+	return strings.NewReplacer(oldnew...).Replace(s)
 }
 
 // sensitiveValues returns the non-empty string values of the provider
 // configuration, including the ones nested in blocks, lists and maps, such as
 // credentials under a list of objects or a map of headers. The values are
-// sorted longest first, so that redacting a value that is a substring of
-// another one cannot leave the rest of the longer one behind.
+// sorted longest first: strings.Replacer compares them in argument order, so
+// where a value is a prefix of another one, the longer one is redacted whole.
 func sensitiveValues(pc ProviderConfiguration) []string {
 	values := appendStrings(nil, reflect.ValueOf(pc))
 	sort.Slice(values, func(i, j int) bool {
