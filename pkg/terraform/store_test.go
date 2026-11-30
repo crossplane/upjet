@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	testingexec "k8s.io/utils/exec/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
 	"github.com/crossplane/upjet/v2/pkg/resource"
@@ -207,5 +208,93 @@ func TestWorkspaceStoreGetImportIDFnStateVsTerraformID(t *testing.T) {
 	}
 	if strings.Contains(stateStr, "import-id-for-terraform") {
 		t.Errorf("terraform.tfstate should NOT contain import ID 'import-id-for-terraform', got:\n%s", stateStr)
+	}
+}
+
+func TestFilterSensitiveInformation(t *testing.T) {
+	type args struct {
+		configuration ProviderConfiguration
+		out           string
+	}
+	cases := map[string]struct {
+		reason string
+		args   args
+		want   string
+	}{
+		"TopLevelString": {
+			reason: "Top-level string values of the provider configuration should be redacted.",
+			args: args{
+				configuration: ProviderConfiguration{"token": "fake-token"},
+				out:           `{"provider":{"example":{"token":"fake-token"}}}`,
+			},
+			want: `{"provider":{"example":{"token":"REDACTED"}}}`,
+		},
+		"StringsInListOfObjects": {
+			reason: "String values in a list of nested blocks, e.g. credentials under a list, should be redacted.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"domain": "api.example.com",
+					"system_api": []any{
+						map[string]any{"audience": "https://api.example.com", "key": "fake-private-key", "user": "fake-user"},
+					},
+				},
+				out: `{"provider":{"example":{"domain":"api.example.com","system_api":[{"audience":"https://api.example.com","key":"fake-private-key","user":"fake-user"}]}}}`,
+			},
+			want: `{"provider":{"example":{"domain":"REDACTED","system_api":[{"audience":"REDACTED","key":"REDACTED","user":"REDACTED"}]}}}`,
+		},
+		"StringsInMap": {
+			reason: "String values in a nested map, e.g. request headers, should be redacted.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"headers": map[string]any{"Authorization": "Bearer fake-token"},
+				},
+				out: `{"provider":{"example":{"headers":{"Authorization":"Bearer fake-token"}}}}`,
+			},
+			want: `{"provider":{"example":{"headers":{"Authorization":"REDACTED"}}}}`,
+		},
+		"TypedValues": {
+			reason: "String values in typed slices, typed maps and pointers should be redacted.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"scopes":  []string{"fake-scope"},
+					"headers": map[string]string{"X-Api-Key": "fake-api-key"},
+					"secret":  ptr.To("fake-secret"),
+				},
+				out: "fake-scope fake-api-key fake-secret",
+			},
+			want: "REDACTED REDACTED REDACTED",
+		},
+		"NonStringAndEmptyValues": {
+			reason: "Non-string and empty values should not alter the output.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"insecure": true,
+					"port":     443,
+					"empty":    "",
+					"nested":   []any{map[string]any{"enabled": false, "name": ""}},
+				},
+				out: `{"provider":{"example":{"insecure":true,"port":443}}}`,
+			},
+			want: `{"provider":{"example":{"insecure":true,"port":443}}}`,
+		},
+		"SubstringOfAnotherValue": {
+			reason: "A value that is a substring of another one should not leave the rest of the longer value behind.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"user":  "fake",
+					"creds": []any{map[string]any{"key": "fake-private-key"}},
+				},
+				out: "user fake, key fake-private-key",
+			},
+			want: "user REDACTED, key REDACTED",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := Setup{Configuration: tc.args.configuration}.filterSensitiveInformation(tc.args.out)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("\n%s\nfilterSensitiveInformation(...): -want, +got:\n%s", tc.reason, diff)
+			}
+		})
 	}
 }

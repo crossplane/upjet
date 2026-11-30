@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -338,12 +340,51 @@ func (ws *WorkspaceStore) initMetrics() {
 }
 
 func (ts Setup) filterSensitiveInformation(s string) string {
-	for _, v := range ts.Configuration {
-		if str, ok := v.(string); ok && str != "" {
-			s = strings.ReplaceAll(s, str, "REDACTED")
-		}
+	for _, v := range sensitiveValues(ts.Configuration) {
+		s = strings.ReplaceAll(s, v, "REDACTED")
 	}
 	return s
+}
+
+// sensitiveValues returns the non-empty string values of the provider
+// configuration, including the ones nested in blocks, lists and maps, such as
+// credentials under a list of objects or a map of headers. The values are
+// sorted longest first, so that redacting a value that is a substring of
+// another one cannot leave the rest of the longer one behind.
+func sensitiveValues(pc ProviderConfiguration) []string {
+	values := appendStrings(nil, reflect.ValueOf(pc))
+	sort.Slice(values, func(i, j int) bool {
+		if len(values[i]) != len(values[j]) {
+			return len(values[i]) > len(values[j])
+		}
+		return values[i] < values[j]
+	})
+	return slices.Compact(values)
+}
+
+// appendStrings appends the non-empty strings found in v, walking into
+// interfaces, pointers, map values, slices and arrays.
+func appendStrings(values []string, v reflect.Value) []string {
+	switch v.Kind() { //nolint:exhaustive // other kinds hold no strings
+	case reflect.String:
+		if s := v.String(); s != "" {
+			values = append(values, s)
+		}
+	case reflect.Interface, reflect.Pointer:
+		if !v.IsNil() {
+			values = appendStrings(values, v.Elem())
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			values = appendStrings(values, iter.Value())
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			values = appendStrings(values, v.Index(i))
+		}
+	}
+	return values
 }
 
 func (ws *WorkspaceStore) reportTFProcesses(interval time.Duration) {
