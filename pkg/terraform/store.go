@@ -339,30 +339,47 @@ func (ws *WorkspaceStore) initMetrics() {
 	}
 }
 
+// filterSensitiveInformation replaces each run of s covered by a provider
+// configuration value with a single REDACTED marker. Matches are found in the
+// original string, so a value that overlaps another one, or that is a
+// substring of the marker, cannot leave part of a secret behind.
 func (ts Setup) filterSensitiveInformation(s string) string {
 	values := sensitiveValues(ts.Configuration)
-	oldnew := make([]string, 0, 2*len(values))
-	for _, v := range values {
-		oldnew = append(oldnew, v, "REDACTED")
+	if len(values) == 0 {
+		return s
 	}
-	// A single pass does not scan the inserted markers again, so a value
-	// that is a substring of "REDACTED" cannot garble them.
-	return strings.NewReplacer(oldnew...).Replace(s)
+	redact := make([]bool, len(s))
+	for _, v := range values {
+		for i := 0; ; {
+			j := strings.Index(s[i:], v)
+			if j < 0 {
+				break
+			}
+			for k := i + j; k < i+j+len(v); k++ {
+				redact[k] = true
+			}
+			i += j + 1
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		switch {
+		case !redact[i]:
+			b.WriteByte(s[i])
+		case i == 0 || !redact[i-1]:
+			b.WriteString("REDACTED")
+		}
+	}
+	return b.String()
 }
 
-// sensitiveValues returns the non-empty string values of the provider
-// configuration, including the ones nested in blocks, lists and maps, such as
-// credentials under a list of objects or a map of headers. The values are
-// sorted longest first: strings.Replacer compares them in argument order, so
-// where a value is a prefix of another one, the longer one is redacted whole.
+// sensitiveValues returns the distinct non-empty string values of the
+// provider configuration, including the ones nested in blocks, lists and maps,
+// such as credentials under a list of objects or a map of headers.
 func sensitiveValues(pc ProviderConfiguration) []string {
 	values := appendStrings(nil, reflect.ValueOf(pc))
-	sort.Slice(values, func(i, j int) bool {
-		if len(values[i]) != len(values[j]) {
-			return len(values[i]) > len(values[j])
-		}
-		return values[i] < values[j]
-	})
+	slices.Sort(values)
 	return slices.Compact(values)
 }
 

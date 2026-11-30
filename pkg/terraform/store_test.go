@@ -310,6 +310,25 @@ func TestFilterSensitiveInformation(t *testing.T) {
 			},
 			want: "REDACTED",
 		},
+		"CrossingOverlap": {
+			reason: "A value whose match starts earlier and ends inside another value should not leave the rest of that value behind.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"token":   "fake-secret",
+					"headers": map[string]string{"X-Prefix": "Bearer f"},
+				},
+				out: "Authorization: Bearer fake-secret",
+			},
+			want: "Authorization: REDACTED",
+		},
+		"RepeatedValue": {
+			reason: "Every occurrence of a value should be redacted.",
+			args: args{
+				configuration: ProviderConfiguration{"token": "fake-token"},
+				out:           "fake-token, fake-token",
+			},
+			want: "REDACTED, REDACTED",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
