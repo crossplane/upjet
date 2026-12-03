@@ -6,12 +6,15 @@ package controller
 
 import (
 	"context"
+	"math"
+	"math/big"
 	"testing"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -2024,6 +2027,79 @@ func TestNullCollectionsAsEmpty(t *testing.T) {
 			}
 			if !got.Equal(tc.want) {
 				t.Errorf("%s\nnullCollectionsAsEmpty(...):\nwant: %s\ngot:  %s", tc.reason, tc.want, got)
+			}
+		})
+	}
+}
+
+func TestTFValueToGoValueNumber(t *testing.T) {
+	type args struct {
+		number string
+	}
+	type want struct {
+		value any
+		err   error
+	}
+	cases := map[string]struct {
+		reason string
+		args
+		want
+	}{
+		"Integer": {
+			reason: "An integer in the int64 range is converted to an int64.",
+			args:   args{number: "1000"},
+			want:   want{value: int64(1000)},
+		},
+		"MaxInt64": {
+			reason: "The largest int64 is converted to an int64.",
+			args:   args{number: "9223372036854775807"},
+			want:   want{value: int64(math.MaxInt64)},
+		},
+		"IntegerAboveMaxInt64": {
+			reason: "The first integer above the int64 range is converted to a float64.",
+			args:   args{number: "9223372036854775808"},
+			want:   want{value: float64(1 << 63)},
+		},
+		"LargeInteger": {
+			reason: "An integer-valued number far above the int64 range is converted to a float64.",
+			args:   args{number: "1e50"},
+			want:   want{value: 1e50},
+		},
+		"LargeNegativeInteger": {
+			reason: "An integer-valued number far below the int64 range is converted to a float64.",
+			args:   args{number: "-1e50"},
+			want:   want{value: -1e50},
+		},
+		"Fraction": {
+			reason: "A number that is not an integer is converted to a float64.",
+			args:   args{number: "1e-50"},
+			want:   want{value: 1e-50},
+		},
+		"Float64Overflow": {
+			reason: "A number above the float64 range is rejected.",
+			args:   args{number: "1e400"},
+			want:   want{err: cmpopts.AnyError},
+		},
+		"Float64Underflow": {
+			reason: "A number too small for a float64 is rejected.",
+			args:   args{number: "1e-400"},
+			want:   want{err: cmpopts.AnyError},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// terraform-plugin-go decodes numbers with the same precision
+			number, _, err := big.ParseFloat(tc.args.number, 10, 512, big.ToNearestEven)
+			if err != nil {
+				t.Fatalf("\n%s\nbig.ParseFloat(%q): unexpected error: %v", tc.reason, tc.args.number, err)
+			}
+			got, err := tfValueToGoValue(tftypes.NewValue(tftypes.Number, number))
+			if diff := cmp.Diff(tc.want.err, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("\n%s\ntfValueToGoValue(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.value, got); diff != "" {
+				t.Errorf("\n%s\ntfValueToGoValue(...): -want, +got:\n%s", tc.reason, diff)
 			}
 		})
 	}
