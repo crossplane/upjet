@@ -1019,7 +1019,7 @@ func (n *terraformPluginFrameworkExternalClient) Create(ctx context.Context, mg 
 
 	var stateValueMap map[string]any
 	if goval, err := tfValueToGoValue(newStateAfterApplyVal); err != nil {
-		return managed.ExternalCreation{}, errors.New("cannot convert native state to go map")
+		return managed.ExternalCreation{}, errors.Wrap(err, "cannot convert native state to go map")
 	} else {
 		stateValueMap = goval.(map[string]any)
 	}
@@ -1124,7 +1124,7 @@ func (n *terraformPluginFrameworkExternalClient) Update(ctx context.Context, mg 
 
 	var stateValueMap map[string]any
 	if goval, err := tfValueToGoValue(newStateAfterApplyVal); err != nil {
-		return managed.ExternalUpdate{}, errors.New("cannot convert native state to go map")
+		return managed.ExternalUpdate{}, errors.Wrap(err, "cannot convert native state to go map")
 	} else {
 		stateValueMap = goval.(map[string]any)
 	}
@@ -1270,11 +1270,11 @@ func tfValueToGoValue(input tftypes.Value) (any, error) { //nolint:gocyclo
 		}
 		// try to parse as integer
 		if valBigF.IsInt() {
-			intVal, accuracy := valBigF.Int64()
-			if accuracy != 0 {
-				return nil, fmt.Errorf("value %v cannot be represented as a 64-bit integer", valBigF)
+			if intVal, accuracy := valBigF.Int64(); accuracy == big.Exact {
+				return intVal, nil
 			}
-			return intVal, nil
+			// an integer-valued number outside the int64 range, such as
+			// 1e50, falls through to float64
 		}
 		// try to parse as float64
 		xf, accuracy := valBigF.Float64()
