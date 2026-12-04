@@ -711,6 +711,230 @@ func TestGetSensitiveParameters(t *testing.T) {
 				},
 			},
 		},
+		"WildcardWithSecretReferenceSingleNestedObjects": {
+			args: args{
+				clientFn: func(client *mocks.MockSecretClient) {
+					client.EXPECT().GetSecretData(gomock.Any(), gomock.Eq(&xpv2.SecretReference{
+						Name:      "mcp-headers",
+						Namespace: "crossplane-system",
+					})).Return(map[string][]byte{"Authorization": []byte("Bearer test")}, nil)
+				},
+				from: &fakeManaged{
+					Unstructured: &unstructured.Unstructured{
+						Object: map[string]any{
+							"spec": map[string]any{
+								"forProvider": map[string]any{
+									"tool": []any{
+										map[string]any{
+											"config": map[string]any{
+												"remoteMcp": map[string]any{
+													"headersSecretRef": map[string]any{
+														"name":      "mcp-headers",
+														"namespace": "crossplane-system",
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				into: map[string]any{
+					"tool": []any{
+						map[string]any{
+							"config": []any{
+								map[string]any{
+									"remote_mcp": []any{
+										map[string]any{},
+									},
+								},
+							},
+						},
+					},
+				},
+				mapping: map[string]string{
+					"tool[*].config[*].remote_mcp[*].headers": "spec.forProvider.tool[*].config.remoteMcp.headersSecretRef",
+				},
+			},
+			want: want{
+				out: map[string]any{
+					"tool": []any{
+						map[string]any{
+							"config": []any{
+								map[string]any{
+									"remote_mcp": []any{
+										map[string]any{
+											"headers": map[string]any{
+												"Authorization": "Bearer test",
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"WildcardWithSecretReferenceMultipleElements": {
+			args: args{
+				clientFn: func(client *mocks.MockSecretClient) {
+					client.EXPECT().GetSecretData(gomock.Any(), gomock.Eq(&xpv2.SecretReference{
+						Name:      "headers-a",
+						Namespace: "crossplane-system",
+					})).Return(map[string][]byte{"Authorization": []byte("Bearer a")}, nil)
+					client.EXPECT().GetSecretData(gomock.Any(), gomock.Eq(&xpv2.SecretReference{
+						Name:      "headers-b",
+						Namespace: "crossplane-system",
+					})).Return(map[string][]byte{"Authorization": []byte("Bearer b"), "X-Extra": []byte("extra")}, nil)
+				},
+				from: &fakeManaged{
+					Unstructured: &unstructured.Unstructured{
+						Object: map[string]any{
+							"spec": map[string]any{
+								"forProvider": map[string]any{
+									"tool": []any{
+										map[string]any{
+											"name": "a",
+											"config": map[string]any{
+												"remoteMcp": map[string]any{
+													"headersSecretRef": map[string]any{
+														"name":      "headers-a",
+														"namespace": "crossplane-system",
+													},
+												},
+											},
+										},
+										map[string]any{
+											"name": "b",
+											"config": map[string]any{
+												"remoteMcp": map[string]any{
+													"headersSecretRef": map[string]any{
+														"name":      "headers-b",
+														"namespace": "crossplane-system",
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				into: map[string]any{
+					"tool": []any{
+						map[string]any{
+							"name":   "a",
+							"config": []any{map[string]any{"remote_mcp": []any{map[string]any{}}}},
+						},
+						map[string]any{
+							"name":   "b",
+							"config": []any{map[string]any{"remote_mcp": []any{map[string]any{}}}},
+						},
+					},
+				},
+				mapping: map[string]string{
+					"tool[*].config[*].remote_mcp[*].headers": "spec.forProvider.tool[*].config.remoteMcp.headersSecretRef",
+				},
+			},
+			want: want{
+				out: map[string]any{
+					"tool": []any{
+						map[string]any{
+							"name": "a",
+							"config": []any{
+								map[string]any{
+									"remote_mcp": []any{
+										map[string]any{
+											"headers": map[string]any{
+												"Authorization": "Bearer a",
+											},
+										},
+									},
+								},
+							},
+						},
+						map[string]any{
+							"name": "b",
+							"config": []any{
+								map[string]any{
+									"remote_mcp": []any{
+										map[string]any{
+											"headers": map[string]any{
+												"Authorization": "Bearer b",
+												"X-Extra":       "extra",
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"WildcardWithSecretReferenceInMapOfObjects": {
+			args: args{
+				clientFn: func(client *mocks.MockSecretClient) {
+					client.EXPECT().GetSecretData(gomock.Any(), gomock.Eq(&xpv2.SecretReference{
+						Name:      "secret-a",
+						Namespace: "crossplane-system",
+					})).Return(map[string][]byte{"password": []byte("pwd-a")}, nil)
+					client.EXPECT().GetSecretData(gomock.Any(), gomock.Eq(&xpv2.SecretReference{
+						Name:      "secret-b",
+						Namespace: "crossplane-system",
+					})).Return(map[string][]byte{"password": []byte("pwd-b")}, nil)
+				},
+				from: &fakeManaged{
+					Unstructured: &unstructured.Unstructured{
+						Object: map[string]any{
+							"spec": map[string]any{
+								"forProvider": map[string]any{
+									"authenticators": map[string]any{
+										"a": map[string]any{
+											"secretPropertiesSecretRef": map[string]any{
+												"name":      "secret-a",
+												"namespace": "crossplane-system",
+											},
+										},
+										"b": map[string]any{
+											"secretPropertiesSecretRef": map[string]any{
+												"name":      "secret-b",
+												"namespace": "crossplane-system",
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				into: map[string]any{
+					"authenticators": map[string]any{
+						"a": map[string]any{},
+						"b": map[string]any{},
+					},
+				},
+				mapping: map[string]string{
+					"authenticators[*].secret_properties": "spec.forProvider.authenticators[*].secretPropertiesSecretRef",
+				},
+			},
+			want: want{
+				out: map[string]any{
+					"authenticators": map[string]any{
+						"a": map[string]any{
+							"secret_properties": map[string]any{"password": "pwd-a"},
+						},
+						"b": map[string]any{
+							"secret_properties": map[string]any{"password": "pwd-b"},
+						},
+					},
+				},
+			},
+		},
 		"MultipleNoWildcard": {
 			args: args{
 				clientFn: func(client *mocks.MockSecretClient) {
