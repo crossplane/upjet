@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -337,13 +339,73 @@ func (ws *WorkspaceStore) initMetrics() {
 	}
 }
 
+// filterSensitiveInformation replaces each run of s covered by a provider
+// configuration value with a single REDACTED marker. Matches are found in the
+// original string, so a value that overlaps another one, or that is a
+// substring of the marker, cannot leave part of a secret behind.
 func (ts Setup) filterSensitiveInformation(s string) string {
-	for _, v := range ts.Configuration {
-		if str, ok := v.(string); ok && str != "" {
-			s = strings.ReplaceAll(s, str, "REDACTED")
+	values := sensitiveValues(ts.Configuration)
+	if len(values) == 0 {
+		return s
+	}
+	redact := make([]bool, len(s))
+	for _, v := range values {
+		for i := 0; ; {
+			j := strings.Index(s[i:], v)
+			if j < 0 {
+				break
+			}
+			for k := i + j; k < i+j+len(v); k++ {
+				redact[k] = true
+			}
+			i += j + 1
 		}
 	}
-	return s
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		switch {
+		case !redact[i]:
+			b.WriteByte(s[i])
+		case i == 0 || !redact[i-1]:
+			b.WriteString("REDACTED")
+		}
+	}
+	return b.String()
+}
+
+// sensitiveValues returns the distinct non-empty string values of the
+// provider configuration, including the ones nested in blocks, lists and maps,
+// such as credentials under a list of objects or a map of headers.
+func sensitiveValues(pc ProviderConfiguration) []string {
+	values := appendStrings(nil, reflect.ValueOf(pc))
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+// appendStrings appends the non-empty strings found in v, walking into
+// interfaces, pointers, map values, slices and arrays.
+func appendStrings(values []string, v reflect.Value) []string {
+	switch v.Kind() { //nolint:exhaustive // other kinds hold no strings
+	case reflect.String:
+		if s := v.String(); s != "" {
+			values = append(values, s)
+		}
+	case reflect.Interface, reflect.Pointer:
+		if !v.IsNil() {
+			values = appendStrings(values, v.Elem())
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			values = appendStrings(values, iter.Value())
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			values = appendStrings(values, v.Index(i))
+		}
+	}
+	return values
 }
 
 func (ws *WorkspaceStore) reportTFProcesses(interval time.Duration) {
