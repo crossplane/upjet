@@ -445,6 +445,30 @@ func TestGetSensitiveParameters(t *testing.T) {
 		args
 		want
 	}{
+		"NotASecretReference": {
+			args: args{
+				clientFn: func(client *mocks.MockSecretClient) {},
+				from: &fakeManaged{
+					Unstructured: &unstructured.Unstructured{
+						Object: map[string]any{
+							"spec": map[string]any{
+								"initProvider": map[string]any{
+									"passwordsSecretRef": []any{"not-a-reference"},
+								},
+							},
+						},
+					},
+				},
+				into: map[string]any{},
+				mapping: map[string]string{
+					"passwords[*]": "passwordsSecretRef[*]",
+				},
+			},
+			want: want{
+				out: map[string]any{},
+				err: errors.Errorf(errFmtCannotGetSecretKeySelector, "spec.initProvider.passwordsSecretRef[0]"),
+			},
+		},
 		"NoSensitiveData": {
 			args: args{
 				clientFn: func(client *mocks.MockSecretClient) {},
