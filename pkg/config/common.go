@@ -108,17 +108,26 @@ func DefaultResource(name string, terraformSchema *schema.Resource, terraformPlu
 // a whole. It's used mostly in cases where there is a field that is
 // represented as a separate CRD, hence you'd like to remove that field from
 // spec.
+//
+// MoveToStatus copies each field before it changes the field.
+// Terraform providers can share one *schema.Schema across resources,
+// for example for "tags". A change to the shared schema would move
+// the field to status in all these resources.
 func MoveToStatus(sch *schema.Resource, fieldpaths ...string) {
 	for _, f := range fieldpaths {
-		s := GetSchema(sch, f)
-		if s == nil {
+		parent, name := ownParent(sch, f)
+		if parent == nil {
 			return
 		}
+		s := copySchema(parent.Schema[name])
+		parent.Schema[name] = s
 		s.Optional = false
 		s.Computed = true
 
 		// We need to move all nodes of that field to status.
 		if el, ok := s.Elem.(*schema.Resource); ok {
+			el = copyResource(el)
+			s.Elem = el
 			l := make([]string, len(el.Schema))
 			i := 0
 			for fi := range el.Schema {
@@ -128,6 +137,47 @@ func MoveToStatus(sch *schema.Resource, fieldpaths ...string) {
 			MoveToStatus(el, l...)
 		}
 	}
+}
+
+// ownParent returns the block that contains the last field in fieldpath
+// and the name of that field. It copies each block on the path so that
+// sch owns the copies. If the field is missing or has no schema,
+// ownParent returns nil and copies nothing.
+//
+//	"a.b.c": sch.a -> copy, a.Elem -> copy, ..., returns (b's block, "c")
+func ownParent(sch *schema.Resource, fieldpath string) (*schema.Resource, string) {
+	// Check the path before copying blocks. If the path is missing,
+	// keep the blocks shared with other resources.
+	if GetSchema(sch, fieldpath) == nil {
+		return nil, ""
+	}
+	fields := strings.Split(fieldpath, ".")
+	current := sch
+	for _, field := range fields[:len(fields)-1] {
+		s := copySchema(current.Schema[field])
+		res := copyResource(s.Elem.(*schema.Resource))
+		s.Elem = res
+		current.Schema[field] = s
+		current = res
+	}
+	return current, fields[len(fields)-1]
+}
+
+// copySchema returns a shallow copy of s.
+func copySchema(s *schema.Schema) *schema.Schema {
+	c := *s
+	return &c
+}
+
+// copyResource returns a copy of r with its own Schema map.
+// The copy shares the field schemas with r.
+func copyResource(r *schema.Resource) *schema.Resource {
+	c := *r
+	c.Schema = make(map[string]*schema.Schema, len(r.Schema))
+	for k, v := range r.Schema {
+		c.Schema[k] = v
+	}
+	return &c
 }
 
 // MarkAsRequired marks the given fieldpaths as required without manipulating
