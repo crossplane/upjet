@@ -777,6 +777,62 @@ p.AddResourceConfigurator("aws_autoscaling_group", func(r *config.Resource) {
 })
 ```
 
+## Immutable Fields
+
+Some Terraform arguments cannot be changed without Terraform destroying and
+recreating the external resource: `ForceNew` in the Terraform Plugin SDK, and
+the `RequiresReplace` plan modifiers in the Terraform Plugin Framework. Upjet
+refuses such an update when it reconciles the managed resource. To let tools
+see these fields before an update is made, configure the provider with
+`config.WithImmutableFieldsAnnotation()`:
+
+```go
+pc := ujconfig.NewProvider([]byte(providerSchema), resourcePrefix, modulePath, []byte(providerMetadata),
+    ujconfig.WithImmutableFieldsAnnotation(),
+    // ...
+)
+```
+
+Each generated CRD then records, for each API version, the `spec.forProvider`
+fields that cannot be changed in its `metadata.annotations`. The CRD schema
+and the runtime behavior do not change.
+
+```yaml
+metadata:
+  annotations:
+    upjet.crossplane.io/immutable-fields.v1beta1: spec.forProvider.name,spec.forProvider.vpcConfig[*].subnetIds
+    upjet.crossplane.io/conditionally-immutable-fields.v1beta1: spec.forProvider.kmsKeyId
+```
+
+Fields that replace the resource only under a condition, as with the Plugin
+Framework's `RequiresReplaceIf` and `RequiresReplaceIfConfigured`, are listed
+under `conditionally-immutable-fields`. CLI-based resources are generated from
+the JSON schema, which has no `ForceNew`, so for them the fields are read from
+the `TerraformProvider` when one is configured. A provider that configures a
+`TerraformProvider` built from the JSON schema for code generation should copy
+`ForceNew` from its Go schema first, as it does for `MaxItems`:
+
+```go
+if err := traverser.TFResourceSchema(sdkProvider.ResourcesMap).Traverse(
+    traverser.NewMaxItemsSync(jsonProvider.ResourcesMap),
+    traverser.NewForceNewSync(jsonProvider.ResourcesMap),
+); err != nil {
+    return nil, err
+}
+```
+
+The fields are kept in the `ImmutableFields` map of `config.Resource`, keyed
+by Terraform field path, so a resource configurator can correct them, for
+example for replacement that a provider implements in a plan modifier of its
+own:
+
+```go
+p.AddResourceConfigurator("aws_example", func(r *config.Resource) {
+    r.ImmutableFields["settings.zone"] = config.ImmutabilityAlways
+    delete(r.ImmutableFields, "description")
+})
+```
+
 ## Initializers
 
 Initializers involve the operations that run before beginning of reconciliation.

@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"go/types"
 	"sort"
+	"strings"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -52,6 +53,14 @@ type Generated struct {
 	AtProviderType   *types.Named
 
 	ValidationRules string
+
+	// ImmutableFields are the sorted spec.forProvider field paths whose
+	// change always makes Terraform replace the external resource.
+	ImmutableFields []string
+	// ConditionallyImmutableFields are the sorted spec.forProvider field
+	// paths whose change makes Terraform replace the external resource
+	// only under some condition.
+	ConditionallyImmutableFields []string
 }
 
 type CRDScope string
@@ -63,6 +72,10 @@ type Builder struct {
 	genTypes        []*types.Named
 	comments        twtypes.Comments
 	validationRules string
+	// immutableFields holds the spec.forProvider field paths of the fields
+	// whose Terraform arguments cannot be changed without replacing the
+	// external resource, by kind of immutability.
+	immutableFields map[config.ImmutabilityKind]map[string]struct{}
 
 	scope CRDScope
 }
@@ -73,7 +86,42 @@ func NewBuilder(pkg *types.Package, scope CRDScope) *Builder {
 		Package:  pkg,
 		comments: twtypes.Comments{},
 		scope:    scope,
+		immutableFields: map[config.ImmutabilityKind]map[string]struct{}{
+			config.ImmutabilityAlways:      {},
+			config.ImmutabilityConditional: {},
+		},
 	}
+}
+
+// addImmutableField records the spec.forProvider path of the given
+// parameter field, whose Terraform argument cannot be changed without
+// replacing the external resource.
+func (g *Builder) addImmutableField(f *Field) {
+	paths, ok := g.immutableFields[f.Immutable]
+	if !ok {
+		return
+	}
+	// A list of primitives ends with a wildcard segment; the field itself is
+	// what cannot change.
+	p := strings.TrimSuffix(traverser.FieldPathWithWildcard(f.CRDPaths), "[*]")
+	// A sensitive parameter is generated as a secret reference.
+	if f.Sensitive && !strings.HasSuffix(p, "SecretRef") {
+		p += "SecretRef"
+	}
+	paths["spec.forProvider."+p] = struct{}{}
+}
+
+// sortedPaths returns the given set of paths in a stable order.
+func sortedPaths(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Build returns parameters and observation types built out of Terraform schema.
@@ -90,6 +138,9 @@ func (g *Builder) Build(cfg *config.Resource) (Generated, error) {
 		InitProviderType: ip,
 		AtProviderType:   ap,
 		ValidationRules:  g.validationRules,
+
+		ImmutableFields:              sortedPaths(g.immutableFields[config.ImmutabilityAlways]),
+		ConditionallyImmutableFields: sortedPaths(g.immutableFields[config.ImmutabilityConditional]),
 	}, errors.Wrapf(err, "cannot build the Types for resource %q", cfg.Name)
 }
 

@@ -502,6 +502,19 @@ type Resource struct {
 	// of the TF Plugin Framework based resource
 	TerraformPluginFrameworkResource fwresource.Resource
 
+	// ImmutableFields maps the Terraform field paths, without wildcards
+	// (e.g. "vpc_config.subnet_ids"), of the arguments that cannot be
+	// changed without Terraform replacing the external resource, to how the
+	// replacement is triggered. It is filled from the Terraform schema when
+	// the provider is configured with WithImmutableFieldsAnnotation, and a
+	// resource configurator may add or remove entries, for example for
+	// replacement that a Plugin Framework provider implements in a plan
+	// modifier of its own. When it has entries, the generated CRD records
+	// the corresponding spec.forProvider fields in its annotations, see
+	// AnnotationKeyImmutableFields. It changes neither the CRD schema nor
+	// the runtime behavior.
+	ImmutableFields map[string]ImmutabilityKind
+
 	// ShortGroup is the short name of the API group of this CRD. The full
 	// CRD API group is calculated by adding the group suffix of the provider.
 	// For example, ShortGroup could be `ec2` where group suffix of the
