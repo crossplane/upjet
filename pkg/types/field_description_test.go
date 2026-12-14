@@ -26,6 +26,9 @@ func TestGetDescription(t *testing.T) {
 		"CollectionMarker":    {doc: "(Set of String) Human-readable label.", want: "Human-readable label."},
 		"BlockMarker":         {doc: "(Block List, Max: 1) Per-node settings.", want: "Per-node settings."},
 		"UnrelatedParenthese": {doc: "(Deprecated) Use node-pool instead.", want: "(Deprecated) Use node-pool instead."},
+		"ProseParentheses":    {doc: "(Set members must be unique) Values.", want: "(Set members must be unique) Values."},
+		"Modifiers":           {doc: "(Attributes Set, Min: 1, Max: 3) Rules.", want: "Rules."},
+		"NestedCollection":    {doc: "(Map of List of String, Sensitive) Secrets.", want: "Secrets."},
 		"Untrimmed":           {doc: "  - A cross-zone setting.", want: "A cross-zone setting."},
 	}
 	for name, tc := range cases {
