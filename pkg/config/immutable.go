@@ -121,23 +121,59 @@ func walkFrameworkAttributes(ctx context.Context, attrs map[string]rschema.Attri
 			continue
 		}
 		path := append(append(make([]string, 0, len(prefix)+1), prefix...), name)
+		children, objectMods := nestedAttribute(a)
 		// Attributes that are only computed cannot be set in a spec.
 		if a.IsRequired() || a.IsOptional() {
-			if k := replacementKind(ctx, attributePlanModifiers(a)); k != "" {
+			// A RequiresReplace on the nested object applies to every
+			// element, so it makes the attribute itself immutable.
+			mods := append(attributePlanModifiers(a), objectMods...)
+			if k := replacementKind(ctx, mods); k != "" {
 				out[traverser.FieldPath(path)] = k
 			}
 		}
-		switch t := a.(type) {
-		case rschema.SingleNestedAttribute:
-			walkFrameworkAttributes(ctx, t.Attributes, path, out)
-		case rschema.ListNestedAttribute:
-			walkFrameworkAttributes(ctx, t.NestedObject.Attributes, path, out)
-		case rschema.SetNestedAttribute:
-			walkFrameworkAttributes(ctx, t.NestedObject.Attributes, path, out)
-		case rschema.MapNestedAttribute:
-			walkFrameworkAttributes(ctx, t.NestedObject.Attributes, path, out)
+		walkFrameworkAttributes(ctx, children, path, out)
+	}
+}
+
+// nestedAttribute returns the child attributes of a nested framework
+// attribute, in its value or pointer form, and for list, set and map nested
+// attributes the plan modifiers of the nested object. It returns nil for any
+// other attribute.
+func nestedAttribute(a rschema.Attribute) (map[string]rschema.Attribute, []describer) { //nolint:gocyclo // one case per nested attribute form
+	var obj *rschema.NestedAttributeObject
+	switch t := a.(type) {
+	case rschema.SingleNestedAttribute:
+		// Its own plan modifiers are object modifiers, which
+		// attributePlanModifiers already returns.
+		return t.Attributes, nil
+	case *rschema.SingleNestedAttribute:
+		if t == nil {
+			return nil, nil
+		}
+		return t.Attributes, nil
+	case rschema.ListNestedAttribute:
+		obj = &t.NestedObject
+	case *rschema.ListNestedAttribute:
+		if t != nil {
+			obj = &t.NestedObject
+		}
+	case rschema.SetNestedAttribute:
+		obj = &t.NestedObject
+	case *rschema.SetNestedAttribute:
+		if t != nil {
+			obj = &t.NestedObject
+		}
+	case rschema.MapNestedAttribute:
+		obj = &t.NestedObject
+	case *rschema.MapNestedAttribute:
+		if t != nil {
+			obj = &t.NestedObject
 		}
 	}
+	if obj == nil {
+		return nil, nil
+	}
+	return obj.Attributes, toDescribers(obj.PlanModifiers)
 }
 
 func walkFrameworkBlocks(ctx context.Context, blocks map[string]rschema.Block, prefix []string, out map[string]ImmutabilityKind) {
@@ -146,90 +182,96 @@ func walkFrameworkBlocks(ctx context.Context, blocks map[string]rschema.Block, p
 			continue
 		}
 		path := append(append(make([]string, 0, len(prefix)+1), prefix...), name)
-		var mods []any
-		switch t := b.(type) {
-		case rschema.SingleNestedBlock:
-			for _, m := range t.PlanModifiers {
-				mods = append(mods, m)
-			}
-			walkFrameworkAttributes(ctx, t.Attributes, path, out)
-			walkFrameworkBlocks(ctx, t.Blocks, path, out)
-		case rschema.ListNestedBlock:
-			for _, m := range t.PlanModifiers {
-				mods = append(mods, m)
-			}
-			walkFrameworkAttributes(ctx, t.NestedObject.Attributes, path, out)
-			walkFrameworkBlocks(ctx, t.NestedObject.Blocks, path, out)
-		case rschema.SetNestedBlock:
-			for _, m := range t.PlanModifiers {
-				mods = append(mods, m)
-			}
-			walkFrameworkAttributes(ctx, t.NestedObject.Attributes, path, out)
-			walkFrameworkBlocks(ctx, t.NestedObject.Blocks, path, out)
-		}
+		attrs, children, mods := nestedBlock(b)
+		walkFrameworkAttributes(ctx, attrs, path, out)
+		walkFrameworkBlocks(ctx, children, path, out)
 		if k := replacementKind(ctx, mods); k != "" {
 			out[traverser.FieldPath(path)] = k
 		}
 	}
 }
 
-// attributePlanModifiers returns the plan modifiers of a framework
-// attribute, whatever its type.
-func attributePlanModifiers(a rschema.Attribute) []any { //nolint:gocyclo // one case per attribute type
-	var mods []any
-	switch t := a.(type) {
-	case interface{ StringPlanModifiers() []planmodifier.String }:
-		for _, m := range t.StringPlanModifiers() {
-			mods = append(mods, m)
+// nestedBlock returns the attributes, the child blocks and the plan
+// modifiers of a framework block, in its value or pointer form. For list
+// and set blocks, the modifiers include those of the nested object, which
+// apply to every element and so make the block itself immutable.
+func nestedBlock(b rschema.Block) (map[string]rschema.Attribute, map[string]rschema.Block, []describer) { //nolint:gocyclo // one case per block form
+	var mods []describer
+	var obj *rschema.NestedBlockObject
+	switch t := b.(type) {
+	case rschema.SingleNestedBlock:
+		return t.Attributes, t.Blocks, toDescribers(t.PlanModifiers)
+	case *rschema.SingleNestedBlock:
+		if t == nil {
+			return nil, nil, nil
 		}
-	case interface{ BoolPlanModifiers() []planmodifier.Bool }:
-		for _, m := range t.BoolPlanModifiers() {
-			mods = append(mods, m)
+		return t.Attributes, t.Blocks, toDescribers(t.PlanModifiers)
+	case rschema.ListNestedBlock:
+		mods, obj = toDescribers(t.PlanModifiers), &t.NestedObject
+	case *rschema.ListNestedBlock:
+		if t != nil {
+			mods, obj = toDescribers(t.PlanModifiers), &t.NestedObject
 		}
-	case interface{ Int64PlanModifiers() []planmodifier.Int64 }:
-		for _, m := range t.Int64PlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ Int32PlanModifiers() []planmodifier.Int32 }:
-		for _, m := range t.Int32PlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ Float64PlanModifiers() []planmodifier.Float64 }:
-		for _, m := range t.Float64PlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ Float32PlanModifiers() []planmodifier.Float32 }:
-		for _, m := range t.Float32PlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ NumberPlanModifiers() []planmodifier.Number }:
-		for _, m := range t.NumberPlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ ListPlanModifiers() []planmodifier.List }:
-		for _, m := range t.ListPlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ SetPlanModifiers() []planmodifier.Set }:
-		for _, m := range t.SetPlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ MapPlanModifiers() []planmodifier.Map }:
-		for _, m := range t.MapPlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ ObjectPlanModifiers() []planmodifier.Object }:
-		for _, m := range t.ObjectPlanModifiers() {
-			mods = append(mods, m)
-		}
-	case interface{ DynamicPlanModifiers() []planmodifier.Dynamic }:
-		for _, m := range t.DynamicPlanModifiers() {
-			mods = append(mods, m)
+	case rschema.SetNestedBlock:
+		mods, obj = toDescribers(t.PlanModifiers), &t.NestedObject
+	case *rschema.SetNestedBlock:
+		if t != nil {
+			mods, obj = toDescribers(t.PlanModifiers), &t.NestedObject
 		}
 	}
-	return mods
+	if obj == nil {
+		return nil, nil, mods
+	}
+	return obj.Attributes, obj.Blocks, append(mods, toDescribers(obj.PlanModifiers)...)
 }
 
+// toDescribers converts a slice of typed plan modifiers, all of which
+// describe themselves, into describers.
+func toDescribers[M describer](ms []M) []describer {
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]describer, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, m)
+	}
+	return out
+}
+
+// attributePlanModifiers returns the plan modifiers of a framework
+// attribute, whatever its type.
+func attributePlanModifiers(a rschema.Attribute) []describer { //nolint:gocyclo // one case per attribute type
+	switch t := a.(type) {
+	case interface{ StringPlanModifiers() []planmodifier.String }:
+		return toDescribers(t.StringPlanModifiers())
+	case interface{ BoolPlanModifiers() []planmodifier.Bool }:
+		return toDescribers(t.BoolPlanModifiers())
+	case interface{ Int64PlanModifiers() []planmodifier.Int64 }:
+		return toDescribers(t.Int64PlanModifiers())
+	case interface{ Int32PlanModifiers() []planmodifier.Int32 }:
+		return toDescribers(t.Int32PlanModifiers())
+	case interface{ Float64PlanModifiers() []planmodifier.Float64 }:
+		return toDescribers(t.Float64PlanModifiers())
+	case interface{ Float32PlanModifiers() []planmodifier.Float32 }:
+		return toDescribers(t.Float32PlanModifiers())
+	case interface{ NumberPlanModifiers() []planmodifier.Number }:
+		return toDescribers(t.NumberPlanModifiers())
+	case interface{ ListPlanModifiers() []planmodifier.List }:
+		return toDescribers(t.ListPlanModifiers())
+	case interface{ SetPlanModifiers() []planmodifier.Set }:
+		return toDescribers(t.SetPlanModifiers())
+	case interface{ MapPlanModifiers() []planmodifier.Map }:
+		return toDescribers(t.MapPlanModifiers())
+	case interface{ ObjectPlanModifiers() []planmodifier.Object }:
+		return toDescribers(t.ObjectPlanModifiers())
+	case interface{ DynamicPlanModifiers() []planmodifier.Dynamic }:
+		return toDescribers(t.DynamicPlanModifiers())
+	}
+	return nil
+}
+
+// describer is what every terraform-plugin-framework plan modifier
+// implements, whatever the type of value it modifies.
 type describer interface {
 	Description(context.Context) string
 }
@@ -237,14 +279,13 @@ type describer interface {
 // replacementKind reports whether the given plan modifiers make Terraform
 // replace the resource: always for RequiresReplace, conditional for
 // RequiresReplaceIf and RequiresReplaceIfConfigured, and "" otherwise.
-func replacementKind(ctx context.Context, mods []any) ImmutabilityKind {
+func replacementKind(ctx context.Context, mods []describer) ImmutabilityKind {
 	var kind ImmutabilityKind
 	for _, m := range mods {
 		if t := reflect.TypeOf(m); t == nil || t.Name() != frameworkRequiresReplaceIfType {
 			continue
 		}
-		d, ok := m.(describer)
-		if ok && d.Description(ctx) == frameworkRequiresReplaceDescription {
+		if m.Description(ctx) == frameworkRequiresReplaceDescription {
 			return ImmutabilityAlways
 		}
 		kind = ImmutabilityConditional

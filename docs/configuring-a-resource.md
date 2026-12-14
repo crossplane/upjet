@@ -793,9 +793,10 @@ pc := ujconfig.NewProvider([]byte(providerSchema), resourcePrefix, modulePath, [
 )
 ```
 
-Each generated CRD then records, for each API version, the `spec.forProvider`
-fields that cannot be changed in its `metadata.annotations`. The CRD schema
-and the runtime behavior do not change.
+Each generated CRD then records, for each API version that is generated
+from the current Terraform schema, the `spec.forProvider` fields that cannot
+be changed in its `metadata.annotations`. The CRD schema and the runtime
+behavior do not change.
 
 ```yaml
 metadata:
@@ -804,9 +805,17 @@ metadata:
     upjet.crossplane.io/conditionally-immutable-fields.v1beta1: spec.forProvider.kmsKeyId
 ```
 
+API versions that are kept from earlier generations through
+`PreviousVersions` are not regenerated, so they carry no annotation unless
+they were generated with the option enabled. A version without immutable
+fields has no annotation either, so a missing annotation does not mean that
+none of a version's fields require replacement.
+
 Fields that replace the resource only under a condition, as with the Plugin
 Framework's `RequiresReplaceIf` and `RequiresReplaceIfConfigured`, are listed
-under `conditionally-immutable-fields`. CLI-based resources are generated from
+under `conditionally-immutable-fields`. A replacement modifier on the nested
+object of a list, set or map attribute or block applies to every element, so
+it lists the attribute or block itself. CLI-based resources are generated from
 the JSON schema, which has no `ForceNew`, so for them the fields are read from
 the `TerraformProvider` when one is configured. A provider that configures a
 `TerraformProvider` built from the JSON schema for code generation should copy

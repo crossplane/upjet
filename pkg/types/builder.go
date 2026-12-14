@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -72,10 +73,10 @@ type Builder struct {
 	genTypes        []*types.Named
 	comments        twtypes.Comments
 	validationRules string
-	// immutableFields holds the spec.forProvider field paths of the fields
-	// whose Terraform arguments cannot be changed without replacing the
-	// external resource, by kind of immutability.
-	immutableFields map[config.ImmutabilityKind]map[string]struct{}
+	// immutableFields holds the generated parameter fields whose
+	// Terraform arguments cannot be changed without replacing the
+	// external resource, with their kind of immutability.
+	immutableFields map[*types.Var]config.ImmutabilityKind
 
 	scope CRDScope
 }
@@ -83,32 +84,93 @@ type Builder struct {
 // NewBuilder returns a new Builder.
 func NewBuilder(pkg *types.Package, scope CRDScope) *Builder {
 	return &Builder{
-		Package:  pkg,
-		comments: twtypes.Comments{},
-		scope:    scope,
-		immutableFields: map[config.ImmutabilityKind]map[string]struct{}{
-			config.ImmutabilityAlways:      {},
-			config.ImmutabilityConditional: {},
-		},
+		Package:         pkg,
+		comments:        twtypes.Comments{},
+		scope:           scope,
+		immutableFields: map[*types.Var]config.ImmutabilityKind{},
 	}
 }
 
-// addImmutableField records the spec.forProvider path of the given
-// parameter field, whose Terraform argument cannot be changed without
-// replacing the external resource.
-func (g *Builder) addImmutableField(f *Field) {
-	paths, ok := g.immutableFields[f.Immutable]
-	if !ok {
+// addImmutableField records that the given generated parameter field holds
+// a Terraform argument that cannot be changed without replacing the
+// external resource. Its spec.forProvider path is resolved once the
+// parameters type is complete, by immutablePaths.
+func (g *Builder) addImmutableField(field *types.Var, kind config.ImmutabilityKind) {
+	if kind == "" {
 		return
 	}
-	// A list of primitives ends with a wildcard segment; the field itself is
-	// what cannot change.
-	p := strings.TrimSuffix(traverser.FieldPathWithWildcard(f.CRDPaths), "[*]")
-	// A sensitive parameter is generated as a secret reference.
-	if f.Sensitive && !strings.HasSuffix(p, "SecretRef") {
-		p += "SecretRef"
+	g.immutableFields[field] = kind
+}
+
+// immutablePaths walks the completed parameters type and returns, by kind
+// of immutability, the set of spec.forProvider paths of the fields that
+// addImmutableField recorded. Walking the generated type, rather than
+// building paths from the Terraform schema, means that the paths use the
+// final JSON names, including JSON tag overrides and the names of secret
+// references, and that fields beneath an observation-only ancestor, which
+// are not part of spec.forProvider, are left out.
+func (g *Builder) immutablePaths(params *types.Named) map[config.ImmutabilityKind]map[string]struct{} {
+	out := map[config.ImmutabilityKind]map[string]struct{}{
+		config.ImmutabilityAlways:      {},
+		config.ImmutabilityConditional: {},
 	}
-	paths["spec.forProvider."+p] = struct{}{}
+	if params != nil && len(g.immutableFields) > 0 {
+		g.walkImmutable(params, "spec.forProvider", out, map[*types.Named]bool{})
+	}
+	return out
+}
+
+func (g *Builder) walkImmutable(t types.Type, prefix string, out map[config.ImmutabilityKind]map[string]struct{}, visiting map[*types.Named]bool) {
+	switch u := t.(type) {
+	case *types.Pointer:
+		g.walkImmutable(u.Elem(), prefix, out, visiting)
+	case *types.Slice:
+		g.walkImmutable(u.Elem(), prefix+"[*]", out, visiting)
+	case *types.Map:
+		g.walkImmutable(u.Elem(), prefix+"[*]", out, visiting)
+	case *types.Named:
+		if visiting[u] {
+			return
+		}
+		visiting[u] = true
+		g.walkImmutable(u.Underlying(), prefix, out, visiting)
+		delete(visiting, u)
+	case *types.Struct:
+		g.walkImmutableStruct(u, prefix, out, visiting)
+	}
+}
+
+func (g *Builder) walkImmutableStruct(s *types.Struct, prefix string, out map[config.ImmutabilityKind]map[string]struct{}, visiting map[*types.Named]bool) {
+	for i := range s.NumFields() {
+		f := s.Field(i)
+		name, ok := jsonFieldName(f, s.Tag(i))
+		if !ok {
+			continue
+		}
+		p := prefix
+		if name != "" {
+			p += "." + name
+		}
+		if paths, ok := out[g.immutableFields[f]]; ok {
+			paths[p] = struct{}{}
+		}
+		g.walkImmutable(f.Type(), p, out, visiting)
+	}
+}
+
+// jsonFieldName returns the JSON name of a struct field from its tag: the
+// field name if there is no json tag, "" for an inlined field, and false
+// for a field that is not serialized.
+func jsonFieldName(f *types.Var, tag string) (string, bool) {
+	v, ok := reflect.StructTag(tag).Lookup("json")
+	if !ok {
+		return f.Name(), true
+	}
+	name, _, _ := strings.Cut(v, ",")
+	if name == "-" {
+		return "", false
+	}
+	return name, true
 }
 
 // sortedPaths returns the given set of paths in a stable order.
@@ -131,6 +193,7 @@ func (g *Builder) Build(cfg *config.Resource) (Generated, error) {
 	}
 
 	fp, ap, ip, err := g.buildResource(cfg.TerraformResource, cfg, nil, nil, false, cfg.Kind)
+	immutable := g.immutablePaths(fp)
 	return Generated{
 		Types:            g.genTypes,
 		Comments:         g.comments,
@@ -139,8 +202,8 @@ func (g *Builder) Build(cfg *config.Resource) (Generated, error) {
 		AtProviderType:   ap,
 		ValidationRules:  g.validationRules,
 
-		ImmutableFields:              sortedPaths(g.immutableFields[config.ImmutabilityAlways]),
-		ConditionallyImmutableFields: sortedPaths(g.immutableFields[config.ImmutabilityConditional]),
+		ImmutableFields:              sortedPaths(immutable[config.ImmutabilityAlways]),
+		ConditionallyImmutableFields: sortedPaths(immutable[config.ImmutabilityConditional]),
 	}, errors.Wrapf(err, "cannot build the Types for resource %q", cfg.Name)
 }
 

@@ -401,9 +401,7 @@ func (f *Field) AddToResource(g *Builder, r *resource, typeNames *TypeNames, opt
 		}
 		r.addParameterField(f, field)
 		r.addInitField(f, field, g, typeNames.InitTypeName, initProviderOverrides.TagOverrides)
-		if f.Immutable != "" {
-			g.addImmutableField(f)
-		}
+		g.addImmutableField(field, f.Immutable)
 	}
 
 	if f.Reference != nil {
