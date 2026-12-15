@@ -207,15 +207,15 @@ func (eg *Generator) writeManifest(writer io.Writer, pm *reference.PavedWithMani
 
 	// Keep the shared manifest array-shaped for references resolved while other
 	// examples are written, and flatten only the copy serialized to YAML.
-	raw, err := json.JSParser.Marshal(pm.Paved.UnstructuredContent())
+	raw, err := pm.Paved.MarshalJSON()
 	if err != nil {
 		return errors.Wrap(err, "cannot copy example resource manifest")
 	}
-	var u map[string]any
-	if err := json.JSParser.Unmarshal(raw, &u); err != nil {
+	var output fieldpath.Paved
+	if err := output.UnmarshalJSON(raw); err != nil {
 		return errors.Wrap(err, "cannot copy example resource manifest")
 	}
-	params, err := fieldpath.Pave(u).GetValue(strings.Join(pm.ParamsPrefix, "."))
+	params, err := output.GetValue(strings.Join(pm.ParamsPrefix, "."))
 	if err != nil {
 		return errors.Wrap(err, "cannot get parameters from paved")
 	}
@@ -225,7 +225,7 @@ func (eg *Generator) writeManifest(writer io.Writer, pm *reference.PavedWithMani
 	}
 	flattenSchemaTypeObjects(pmParams, pm.Config.TerraformResource)
 
-	buff, err := yaml.Marshal(u)
+	buff, err := yaml.Marshal(output.UnstructuredContent())
 	if err != nil {
 		return errors.Wrap(err, "cannot marshal example resource manifest")
 	}

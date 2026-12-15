@@ -6,6 +6,7 @@ package examples
 
 import (
 	"bytes"
+	"os"
 	"testing"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/fieldpath"
@@ -14,7 +15,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
-	"github.com/crossplane/upjet/v2/pkg/registry/reference"
+	"github.com/crossplane/upjet/v2/pkg/registry"
 	"github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 )
 
@@ -95,7 +96,10 @@ func TestFlattenSchemaTypeObjects(t *testing.T) {
 	}
 }
 
-func TestWriteManifestPreservesReferenceShape(t *testing.T) {
+func TestStoreExamplesWithDependency(t *testing.T) {
+	const big = int64(9007199254740993)
+	const depJSON = `{"metadata":[{"uid":"test-uid"}]}`
+	const ref = "${test_resource.example.metadata[0].uid}"
 	r := config.DefaultResource("test_resource", &schema.Resource{Schema: map[string]*schema.Schema{
 		"metadata": {
 			Type: tfjson.SchemaTypeObject,
@@ -103,35 +107,55 @@ func TestWriteManifestPreservesReferenceShape(t *testing.T) {
 				"uid": {Type: schema.TypeString},
 			}},
 		},
-	}}, nil, nil)
-	pm := &reference.PavedWithManifest{
-		Paved: fieldpath.Pave(map[string]any{
-			"metadata": map[string]any{
-				"labels": map[string]string{labelExampleName: "example"},
-			},
-			"spec": map[string]any{
-				"forProvider": map[string]any{
-					"metadata": []any{map[string]any{"uid": "test-uid"}},
-				},
-			},
-		}),
-		ParamsPrefix: []string{"spec", "forProvider"},
-		Config:       r,
+	}}, nil, &registry.Resource{Examples: []registry.ResourceExample{{
+		Name: "example", Manifest: depJSON,
+		Paved: *fieldpath.Pave(map[string]any{"metadata": []any{map[string]any{"uid": "test-uid"}}}),
+	}}})
+	root := config.DefaultResource("test_root", &schema.Resource{}, nil, &registry.Resource{Examples: []registry.ResourceExample{{
+		Name: "root", Manifest: `{"id":9007199254740993,"uid":"` + ref + `"}`,
+		Paved:        *fieldpath.Pave(map[string]any{"id": big, "uid": ref}),
+		Dependencies: registry.Dependencies{"test_resource.example": depJSON},
+	}}})
+	eg := NewGenerator(t.TempDir(), "", "", map[string]*config.Resource{root.Name: root, r.Name: r})
+	for _, cfg := range []*config.Resource{root, r} {
+		if err := eg.Generate("example.org", cfg.Version, cfg); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	var output bytes.Buffer
-	eg := &Generator{}
-	if err := eg.writeManifest(&output, pm, &reference.ResolutionContext{}); err != nil {
-		t.Fatalf("writeManifest(...): %v", err)
+	if err := eg.StoreExamples(); err != nil {
+		t.Fatal(err)
 	}
+	pm := eg.resources[r.Name+".*"]
 	if _, err := pm.Paved.GetString("spec.forProvider.metadata[0].uid"); err != nil {
 		t.Errorf("writeManifest(...) mutated the reference source shape: %v", err)
 	}
-	var manifest map[string]any
-	if err := yaml.Unmarshal(output.Bytes(), &manifest); err != nil {
-		t.Fatalf("cannot unmarshal generated manifest: %v", err)
+	data, err := os.ReadFile(eg.resources[root.Name+".*"].ManifestPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := fieldpath.Pave(manifest).GetString("spec.forProvider.metadata.uid"); err != nil {
-		t.Errorf("writeManifest(...) did not flatten output: %v\n%s", err, output.String())
+	docs := bytes.Split(data, []byte("\n---\n"))
+	if len(docs) != 2 {
+		t.Fatalf("got %d documents, want root and dependency", len(docs))
+	}
+	for i, doc := range docs {
+		var manifest struct {
+			Spec struct {
+				ForProvider struct {
+					ID       int64
+					UID      string
+					Metadata struct{ UID string }
+				}
+			}
+		}
+		if err := yaml.Unmarshal(doc, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		params := manifest.Spec.ForProvider
+		if i == 0 && (params.ID != big || params.UID != "test-uid") {
+			t.Errorf("root parameters: %+v", params)
+		}
+		if i == 1 && params.Metadata.UID != "test-uid" {
+			t.Errorf("dependency parameters: %+v", params)
+		}
 	}
 }
