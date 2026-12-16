@@ -34,6 +34,7 @@ import (
 	"github.com/pkg/errors"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -2155,7 +2156,11 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 		priorState map[string]any
 		stored     []byte
 		planned    []byte
-		call       func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
+		annotation string
+		deleted    bool
+		// unknownApplyState makes the apply return a state with an unknown id
+		unknownApplyState bool
+		call              func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
 	}
 	type want struct {
 		stateID        string
@@ -2165,6 +2170,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 		tracker        []byte
 		plannedPrivate []byte
 		annotation     string
+		patches        int
 		err            error
 	}
 	cases := map[string]struct {
@@ -2173,7 +2179,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 		want
 	}{
 		"Observe": {
-			reason: "Observe should read and plan with the stored private state and keep what the provider returns.",
+			reason: "Observe should read and plan with the stored private state, keep what the provider returns and persist it.",
 			args: args{
 				testConfiguration: testConfiguration{
 					currentStateMap:    existing,
@@ -2191,20 +2197,63 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				tracker:        returned,
 				plannedPrivate: planned,
 				annotation:     string(returned),
+				patches:        1,
 			},
 		},
-		"ObserveGone": {
-			reason: "Observe should clear the private state of an external resource that is gone.",
+		"ObservePlanFailed": {
+			reason: "Observe should persist the private state the provider returns before it plans, so that a failing plan does not keep it from being saved.",
 			args: args{
 				testConfiguration: testConfiguration{
-					plannedStateMap: map[string]any{"name": "example"},
+					currentStateMap: existing,
+					plannedStateMap: existing,
 					readPrivate:     returned,
+					planErr:         errors.New("plan failed"),
 				},
 				stored: stored,
 				call:   observe,
 			},
 			want: want{
+				stateID:     "example-id",
 				readPrivate: stored,
+				planPrivate: returned,
+				tracker:     returned,
+				annotation:  string(returned),
+				patches:     1,
+				err:         cmpopts.AnyError,
+			},
+		},
+		"ObserveNotFound": {
+			reason: "Observe should clear the private state of an external resource it cannot find, but only record the removal, so that a resource an eventually consistent API does not return yet keeps its private state.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: map[string]any{"name": "example"},
+					readPrivate:     returned,
+				},
+				stored:     stored,
+				annotation: string(stored),
+				call:       observe,
+			},
+			want: want{
+				readPrivate: stored,
+			},
+		},
+		"ObserveDeleted": {
+			reason: "Observe should not persist the private state of a resource that is being deleted, so that a private state that cannot be saved does not keep Delete from being called.",
+			args: args{
+				testConfiguration: testConfiguration{
+					currentStateMap: existing,
+					plannedStateMap: existing,
+					readPrivate:     returned,
+				},
+				stored:  stored,
+				deleted: true,
+				call:    observe,
+			},
+			want: want{
+				stateID:     "example-id",
+				readPrivate: stored,
+				planPrivate: returned,
+				tracker:     returned,
 			},
 		},
 		"Create": {
@@ -2305,6 +2354,28 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				err:            cmpopts.AnyError,
 			},
 		},
+		"UpdateFailedWithUnknownState": {
+			reason: "Update should keep the prior state and private state when the provider returns a state with unknown values with a failure.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				priorState:        existing,
+				stored:            stored,
+				planned:           planned,
+				unknownApplyState: true,
+				call:              update,
+			},
+			want: want{
+				stateID:        "example-id",
+				applyPrivate:   planned,
+				tracker:        stored,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
 		"Delete": {
 			reason: "Delete should apply with the stored private state, as it is not planned, and clear it once the external resource is gone.",
 			args: args{
@@ -2321,6 +2392,28 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				plannedPrivate: planned,
 			},
 		},
+		"DeleteFailedWithPartialState": {
+			reason: "Delete should keep a state the provider returns with a failure together with its private state, so that the retry gets them.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					newStateMap:     map[string]any{"id": "partial-id", "name": "example"},
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				priorState: existing,
+				stored:     stored,
+				planned:    planned,
+				call:       deleteFn,
+			},
+			want: want{
+				stateID:        "partial-id",
+				applyPrivate:   stored,
+				tracker:        returned,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2333,8 +2426,27 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 			tc.args.capturedReadRequest = &readReq
 			tc.args.capturedPlanRequest = &planReq
 			tc.args.capturedApplyRequest = &applyReq
-			tc.args.kube = &test.MockClient{MockPatch: test.NewMockPatchFn(nil)}
+			patches := 0
+			tc.args.kube = &test.MockClient{MockPatch: func(context.Context, client.Object, client.Patch, ...client.PatchOption) error {
+				patches++
+				return nil
+			}}
+			if tc.args.annotation != "" {
+				tc.args.obj.SetAnnotations(map[string]string{upresource.AnnotationKeyPrivateRawAttribute: tc.args.annotation})
+			}
+			if tc.args.deleted {
+				tc.args.obj.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+			}
 			n := prepareTPFExternalWithTestConfig(tc.args.testConfiguration)
+			if tc.args.unknownApplyState {
+				srv := n.server.(*mockTPFProviderServer)
+				apply := srv.ApplyResourceChangeFn
+				srv.ApplyResourceChangeFn = func(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+					resp, err := apply(ctx, req)
+					resp.NewState = unknownIDState(t, n.resourceValueTerraformType)
+					return resp, err
+				}
+			}
 			if tc.args.priorState != nil {
 				prior, err := protov6DynamicValueFromMap(tc.args.priorState, n.resourceValueTerraformType)
 				if err != nil {
@@ -2353,6 +2465,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				tracker:        n.opTracker.GetFrameworkPrivate(),
 				plannedPrivate: n.plannedPrivate,
 				annotation:     tc.args.obj.GetAnnotations()[upresource.AnnotationKeyPrivateRawAttribute],
+				patches:        patches,
 			}
 			got.stateID = trackedStateID(t, n)
 			if readReq != nil {
@@ -2617,6 +2730,23 @@ func TestTPFPrivateStateRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unknownIDState returns a state of the given type whose id is unknown, as a
+// provider can return when it saves the planned state and then fails.
+func unknownIDState(t *testing.T, ty tftypes.Type) *tfprotov6.DynamicValue {
+	t.Helper()
+	attrs := map[string]tftypes.Value{}
+	for name, at := range ty.(tftypes.Object).AttributeTypes {
+		attrs[name] = tftypes.NewValue(at, nil)
+	}
+	attrs["id"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	attrs["name"] = tftypes.NewValue(tftypes.String, "example")
+	dv, err := tfprotov6.NewDynamicValue(ty, tftypes.NewValue(ty, attrs))
+	if err != nil {
+		t.Fatalf("cannot build a state with an unknown id: %v", err)
+	}
+	return &dv
 }
 
 // trackedStateID returns the id of the Terraform state the given external

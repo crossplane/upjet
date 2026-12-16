@@ -666,7 +666,8 @@ func nullCollectionsAsEmptyInPath(p *tftypes.AttributePath) (*tftypes.AttributeP
 }
 
 // recoverExternalName tries to extract the externalname from the current TF state
-// and sets it to the runtime MR object. Returns whether the externalname is changed.
+// and sets it to the runtime MR object, together with the private state of the
+// TF state. Returns whether the externalname is changed.
 func (n *terraformPluginFrameworkExternalClient) recoverExternalName(mg xpresource.Managed) (isChanged bool) {
 	if !n.opTracker.HasFrameworkTFState() || meta.GetExternalName(mg) != "" {
 		return false
@@ -684,10 +685,18 @@ func (n *terraformPluginFrameworkExternalClient) recoverExternalName(mg xpresour
 		return false
 	}
 	changed, err := n.setExternalName(mg, tfStateMap)
-	if err != nil {
+	if err != nil || !changed {
 		return false
 	}
-	return changed
+	// Record the private state of the partial state together with the
+	// external name, so that the managed reconciler saves both in the same
+	// update. As in Create, a private state that does not fit is not an
+	// error here: it would keep the external name from being saved. The
+	// next Observe reports it.
+	if _, err := setPrivateAnnotation(mg, n.opTracker.GetFrameworkPrivate()); err != nil {
+		n.logger.Debug("Cannot record the Terraform private state on the managed resource", "error", err)
+	}
+	return true
 }
 
 // hasResourceNotFoundDiagnostic checks whether supplied TF ReadResource diagnostics
@@ -856,6 +865,24 @@ func (n *terraformPluginFrameworkExternalClient) Observe(ctx context.Context, mg
 		}
 	}
 
+	switch {
+	case !resourceExists:
+		// Only record the removal: the managed reconciler saves it before it
+		// calls Create, and not if it waits for a resource it has just created,
+		// which an eventually consistent API may not return yet.
+		if _, err := setPrivateAnnotation(mg, nil); err != nil {
+			return managed.ExternalObservation{}, err
+		}
+	case !meta.WasDeleted(mg):
+		// Persist before the plan, so that a failing plan does not keep a new
+		// private state from being saved. Not for a resource that is being
+		// deleted: Delete sends the private state the tracker holds, and
+		// failing here would keep Delete from being called.
+		if err := n.persistPrivate(ctx, mg); err != nil {
+			return managed.ExternalObservation{}, err
+		}
+	}
+
 	var stateValueMap map[string]any
 	if resourceExists {
 		if conv, err := tfValueToGoValue(tfStateValue); err != nil {
@@ -977,10 +1004,6 @@ func (n *terraformPluginFrameworkExternalClient) Observe(ctx context.Context, mg
 		} else {
 			specUpdateRequired = specUpdateRequired || nameChanged
 		}
-	}
-
-	if err := n.persistPrivate(ctx, mg); err != nil {
-		return managed.ExternalObservation{}, err
 	}
 
 	return managed.ExternalObservation{
@@ -1149,7 +1172,7 @@ func (n *terraformPluginFrameworkExternalClient) Update(ctx context.Context, mg 
 		// (partial) state the provider returns together with its private
 		// state, as Create does, so that the next read gets a pair the
 		// provider returned. Without a state, keep the prior pair.
-		if hasPartialState(applyResponse.NewState) {
+		if n.hasPartialState(applyResponse.NewState) {
 			n.opTracker.SetFrameworkTFState(applyResponse.NewState)
 			n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 		}
@@ -1234,6 +1257,14 @@ func (n *terraformPluginFrameworkExternalClient) Delete(ctx context.Context, _ x
 	}
 	metrics.ExternalAPITime.WithLabelValues("delete").Observe(time.Since(start).Seconds())
 	if fatalDiags := getFatalDiagnostics(applyResponse.Diagnostics); fatalDiags != nil {
+		// A provider can change the private state when a delete fails, for
+		// example to remember an operation that is still running. Keep a state
+		// it returns together with its private state, as Update does, so that
+		// the retry gets them.
+		if n.hasPartialState(applyResponse.NewState) {
+			n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+			n.opTracker.SetFrameworkPrivate(applyResponse.Private)
+		}
 		return managed.ExternalDelete{}, errors.Wrap(fatalDiags, "resource deletion call returned error diags")
 	}
 	n.opTracker.SetFrameworkTFState(applyResponse.NewState)
@@ -1268,13 +1299,15 @@ func (n *terraformPluginFrameworkExternalClient) setExternalName(mg xpresource.M
 }
 
 // hasPartialState reports whether the given state returned with a failed
-// apply is a non-null state that can be kept.
-func hasPartialState(state *tfprotov6.DynamicValue) bool {
+// apply is a non-null, fully known state that can be kept. A provider can
+// save the planned state and then fail, so the state may contain unknown
+// values, which a later Observe cannot convert.
+func (n *terraformPluginFrameworkExternalClient) hasPartialState(state *tfprotov6.DynamicValue) bool {
 	if state == nil {
 		return false
 	}
-	isNull, err := state.IsNull()
-	return err == nil && !isNull
+	v, err := state.Unmarshal(n.resourceValueTerraformType)
+	return err == nil && !v.IsNull() && v.IsFullyKnown()
 }
 
 // privateFromAnnotation returns the Terraform provider-defined private state

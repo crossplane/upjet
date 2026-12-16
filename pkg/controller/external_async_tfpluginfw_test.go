@@ -8,14 +8,17 @@ import (
 	"context"
 	"testing"
 
+	xpmeta "github.com/crossplane/crossplane-runtime/v2/pkg/meta"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
 	"github.com/google/go-cmp/cmp"
+	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
+	upresource "github.com/crossplane/upjet/v2/pkg/resource"
 	"github.com/crossplane/upjet/v2/pkg/terraform"
 )
 
@@ -433,4 +436,80 @@ func TestAsyncTerraformPluginFrameworkDeleteRace(t *testing.T) {
 	}()
 	<-extDone
 	<-mrDone
+}
+
+func TestAsyncTerraformPluginFrameworkObserveRecoversPrivateState(t *testing.T) {
+	type args struct {
+		private []byte
+	}
+	type want struct {
+		obs         managed.ExternalObservation
+		annotations map[string]string
+	}
+	cases := map[string]struct {
+		reason string
+		args
+		want
+	}{
+		"WithPrivateState": {
+			reason: "Observe should record the private state of a partial state it recovers together with the external name, so that both are saved in the same update.",
+			args: args{
+				private: []byte(`{"partial":"MQ=="}`),
+			},
+			want: want{
+				obs: managed.ExternalObservation{
+					ResourceExists:          true,
+					ResourceUpToDate:        true,
+					ResourceLateInitialized: true,
+				},
+				annotations: map[string]string{
+					xpmeta.AnnotationKeyExternalName:            "partial-id",
+					upresource.AnnotationKeyPrivateRawAttribute: `{"partial":"MQ=="}`,
+				},
+			},
+		},
+		"WithoutPrivateState": {
+			reason: "Observe should only record the external name of a partial state it recovers without a private state.",
+			want: want{
+				obs: managed.ExternalObservation{
+					ResourceExists:          true,
+					ResourceUpToDate:        true,
+					ResourceLateInitialized: true,
+				},
+				annotations: map[string]string{
+					xpmeta.AnnotationKeyExternalName: "partial-id",
+				},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			obj := newBaseObject()
+			n := prepareTerraformPluginFrameworkAsyncExternal(testConfiguration{
+				r:   newMockBaseTPFResource(),
+				cfg: newBaseUpjetConfig(),
+				obj: obj,
+			}, CallbackFns{})
+			partial, err := protov6DynamicValueFromMap(map[string]any{"id": "partial-id", "name": "example"}, n.resourceValueTerraformType)
+			if err != nil {
+				t.Fatalf("cannot build the partial state: %v", err)
+			}
+			n.opTracker.SetFrameworkTFState(partial)
+			n.opTracker.SetFrameworkPrivate(tc.args.private)
+			n.opTracker.LastOperation.MarkStart("create")
+			n.opTracker.LastOperation.SetError(errors.New("create failed"))
+			n.opTracker.LastOperation.MarkEnd()
+
+			obs, err := n.Observe(t.Context(), &obj)
+			if err != nil {
+				t.Fatalf("\n%s\nObserve(...): unexpected error: %v", tc.reason, err)
+			}
+			if diff := cmp.Diff(tc.want.obs, obs); diff != "" {
+				t.Errorf("\n%s\nObserve(...): -want observation, +got observation:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.annotations, obj.GetAnnotations()); diff != "" {
+				t.Errorf("\n%s\nObserve(...): -want annotations, +got annotations:\n%s", tc.reason, diff)
+			}
+		})
+	}
 }
