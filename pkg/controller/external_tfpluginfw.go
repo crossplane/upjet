@@ -873,13 +873,16 @@ func (n *terraformPluginFrameworkExternalClient) Observe(ctx context.Context, mg
 		if _, err := setPrivateAnnotation(mg, nil); err != nil {
 			return managed.ExternalObservation{}, err
 		}
-	case !meta.WasDeleted(mg):
+	default:
 		// Persist before the plan, so that a failing plan does not keep a new
-		// private state from being saved. Not for a resource that is being
-		// deleted: Delete sends the private state the tracker holds, and
-		// failing here would keep Delete from being called.
+		// private state from being saved. Also for a resource that is being
+		// deleted, so that a restart during the deletion does not lose it,
+		// but without failing: that would keep Delete from being called.
 		if err := n.persistPrivate(ctx, mg); err != nil {
-			return managed.ExternalObservation{}, err
+			if !meta.WasDeleted(mg) {
+				return managed.ExternalObservation{}, err
+			}
+			n.logger.Debug("Cannot save the Terraform private state of a resource that is being deleted", "error", err)
 		}
 	}
 

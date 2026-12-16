@@ -2158,6 +2158,8 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 		planned    []byte
 		annotation string
 		deleted    bool
+		// patchErr makes saving the annotation fail
+		patchErr error
 		// unknownApplyState makes the apply return a state with an unknown id
 		unknownApplyState bool
 		call              func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
@@ -2238,7 +2240,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 			},
 		},
 		"ObserveDeleted": {
-			reason: "Observe should not persist the private state of a resource that is being deleted, so that a private state that cannot be saved does not keep Delete from being called.",
+			reason: "Observe should persist the private state of a resource that is being deleted, so that a restart during the deletion does not lose it.",
 			args: args{
 				testConfiguration: testConfiguration{
 					currentStateMap: existing,
@@ -2254,6 +2256,29 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				readPrivate: stored,
 				planPrivate: returned,
 				tracker:     returned,
+				annotation:  string(returned),
+				patches:     1,
+			},
+		},
+		"ObserveDeletedPersistFailed": {
+			reason: "Observe should not fail when it cannot persist the private state of a resource that is being deleted, so that Delete is still called.",
+			args: args{
+				testConfiguration: testConfiguration{
+					currentStateMap: existing,
+					plannedStateMap: existing,
+					readPrivate:     returned,
+				},
+				stored:   stored,
+				deleted:  true,
+				patchErr: errors.New("patch failed"),
+				call:     observe,
+			},
+			want: want{
+				stateID:     "example-id",
+				readPrivate: stored,
+				planPrivate: returned,
+				tracker:     returned,
+				patches:     1,
 			},
 		},
 		"Create": {
@@ -2429,7 +2454,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 			patches := 0
 			tc.args.kube = &test.MockClient{MockPatch: func(context.Context, client.Object, client.Patch, ...client.PatchOption) error {
 				patches++
-				return nil
+				return tc.args.patchErr
 			}}
 			if tc.args.annotation != "" {
 				tc.args.obj.SetAnnotations(map[string]string{upresource.AnnotationKeyPrivateRawAttribute: tc.args.annotation})
