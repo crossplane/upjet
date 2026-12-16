@@ -2152,9 +2152,10 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 	}
 	type args struct {
 		testConfiguration
-		stored  []byte
-		planned []byte
-		call    func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
+		priorState map[string]any
+		stored     []byte
+		planned    []byte
+		call       func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
 	}
 	type want struct {
 		stateID        string
@@ -2291,11 +2292,13 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 					applyPrivate:    returned,
 					applyDiags:      failed,
 				},
-				stored:  stored,
-				planned: planned,
-				call:    update,
+				priorState: existing,
+				stored:     stored,
+				planned:    planned,
+				call:       update,
 			},
 			want: want{
+				stateID:        "example-id",
 				applyPrivate:   planned,
 				tracker:        stored,
 				plannedPrivate: planned,
@@ -2332,6 +2335,13 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 			tc.args.capturedApplyRequest = &applyReq
 			tc.args.kube = &test.MockClient{MockPatch: test.NewMockPatchFn(nil)}
 			n := prepareTPFExternalWithTestConfig(tc.args.testConfiguration)
+			if tc.args.priorState != nil {
+				prior, err := protov6DynamicValueFromMap(tc.args.priorState, n.resourceValueTerraformType)
+				if err != nil {
+					t.Fatalf("cannot build the prior state: %v", err)
+				}
+				n.opTracker.SetFrameworkTFState(prior)
+			}
 			n.opTracker.SetFrameworkPrivate(tc.args.stored)
 			n.plannedPrivate = tc.args.planned
 
