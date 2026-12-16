@@ -1144,13 +1144,19 @@ func (n *terraformPluginFrameworkExternalClient) Update(ctx context.Context, mg 
 		return managed.ExternalUpdate{}, errors.Wrap(err, "cannot update resource")
 	}
 	metrics.ExternalAPITime.WithLabelValues("update").Observe(time.Since(start).Seconds())
-	// Like Terraform, keep the private state the provider returns even when
-	// the update fails: it may record what the update got done.
-	n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 	if fatalDiags := getFatalDiagnostics(applyResponse.Diagnostics); fatalDiags != nil {
+		// A failed update may have changed the external resource. Keep a
+		// (partial) state the provider returns together with its private
+		// state, as Create does, so that the next read gets a pair the
+		// provider returned. Without a state, keep the prior pair.
+		if hasPartialState(applyResponse.NewState) {
+			n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+			n.opTracker.SetFrameworkPrivate(applyResponse.Private)
+		}
 		return managed.ExternalUpdate{}, errors.Wrap(fatalDiags, "resource update call returned error diags")
 	}
 	n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+	n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 	if n.supportsIdentity() {
 		n.opTracker.SetFrameworkIdentity(applyResponse.NewIdentity)
 	}
@@ -1259,6 +1265,16 @@ func (n *terraformPluginFrameworkExternalClient) setExternalName(mg xpresource.M
 	// we have to make sure the newly set external-name is recorded
 	meta.SetExternalName(mg, newName)
 	return oldName != newName, nil
+}
+
+// hasPartialState reports whether the given state returned with a failed
+// apply is a non-null state that can be kept.
+func hasPartialState(state *tfprotov6.DynamicValue) bool {
+	if state == nil {
+		return false
+	}
+	isNull, err := state.IsNull()
+	return err == nil && !isNull
 }
 
 // privateFromAnnotation returns the Terraform provider-defined private state

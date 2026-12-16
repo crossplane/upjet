@@ -2157,6 +2157,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 		call    func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
 	}
 	type want struct {
+		stateID        string
 		readPrivate    []byte
 		planPrivate    []byte
 		applyPrivate   []byte
@@ -2183,6 +2184,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				call:   observe,
 			},
 			want: want{
+				stateID:        "example-id",
 				readPrivate:    stored,
 				planPrivate:    returned,
 				tracker:        returned,
@@ -2216,6 +2218,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				call:    create,
 			},
 			want: want{
+				stateID:        "example-id",
 				applyPrivate:   planned,
 				tracker:        returned,
 				plannedPrivate: planned,
@@ -2253,13 +2256,35 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				call:    update,
 			},
 			want: want{
+				stateID:        "example-id",
 				applyPrivate:   planned,
 				tracker:        returned,
 				plannedPrivate: planned,
 			},
 		},
-		"UpdateFailed": {
-			reason: "Update should keep the private state the provider returns with a failure.",
+		"UpdateFailedWithPartialState": {
+			reason: "Update should keep a partial state the provider returns with a failure together with its private state.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					newStateMap:     map[string]any{"id": "partial-id", "name": "example"},
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				stored:  stored,
+				planned: planned,
+				call:    update,
+			},
+			want: want{
+				stateID:        "partial-id",
+				applyPrivate:   planned,
+				tracker:        returned,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
+		"UpdateFailedWithoutState": {
+			reason: "Update should keep the prior state and private state when the provider returns no state with a failure.",
 			args: args{
 				testConfiguration: testConfiguration{
 					plannedStateMap: existing,
@@ -2272,7 +2297,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 			},
 			want: want{
 				applyPrivate:   planned,
-				tracker:        returned,
+				tracker:        stored,
 				plannedPrivate: planned,
 				err:            cmpopts.AnyError,
 			},
@@ -2319,6 +2344,7 @@ func TestTPFPrivateStatePropagation(t *testing.T) {
 				plannedPrivate: n.plannedPrivate,
 				annotation:     tc.args.obj.GetAnnotations()[upresource.AnnotationKeyPrivateRawAttribute],
 			}
+			got.stateID = trackedStateID(t, n)
 			if readReq != nil {
 				got.readPrivate = readReq.Private
 			}
@@ -2581,6 +2607,29 @@ func TestTPFPrivateStateRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// trackedStateID returns the id of the Terraform state the given external
+// client's operation tracker holds, or "" if it holds none.
+func trackedStateID(t *testing.T, n *terraformPluginFrameworkExternalClient) string {
+	t.Helper()
+	st := n.opTracker.GetFrameworkTFState()
+	if st == nil {
+		return ""
+	}
+	v, err := st.Unmarshal(n.resourceValueTerraformType)
+	if err != nil {
+		t.Fatalf("cannot unmarshal the tracked state: %v", err)
+	}
+	if v.IsNull() {
+		return ""
+	}
+	m, err := tfValueToGoValue(v)
+	if err != nil {
+		t.Fatalf("cannot convert the tracked state: %v", err)
+	}
+	id, _ := m.(map[string]any)["id"].(string)
+	return id
 }
 
 // privateStateToken is the private state the provider server
