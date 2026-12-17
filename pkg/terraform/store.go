@@ -32,6 +32,7 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/config"
 	"github.com/crossplane/upjet/v2/pkg/metrics"
 	"github.com/crossplane/upjet/v2/pkg/resource"
+	"github.com/crossplane/upjet/v2/pkg/resource/json"
 )
 
 const (
@@ -376,9 +377,20 @@ func (ts Setup) filterSensitiveInformation(s string) string {
 
 // sensitiveValues returns the distinct non-empty string values of the
 // provider configuration, including the ones nested in blocks, lists and maps,
-// such as credentials under a list of objects or a map of headers.
+// such as credentials under a list of objects or a map of headers. It collects
+// each value as the configuration holds it and as main.tf.json holds it, where
+// struct fields follow their json tags, []byte values are base64 encoded and
+// values with their own JSON encoding use it.
 func sensitiveValues(pc ProviderConfiguration) []string {
 	values := appendStrings(nil, reflect.ValueOf(pc))
+	// The same encoding as WriteMainTF. If it fails, there is no main.tf.json
+	// to quote, and the raw values above are all the output can contain.
+	if raw, err := json.JSParser.Marshal(pc); err == nil {
+		var doc any
+		if err := json.JSParser.Unmarshal(raw, &doc); err == nil {
+			values = appendStrings(values, reflect.ValueOf(doc))
+		}
+	}
 	slices.Sort(values)
 	return slices.Compact(values)
 }
@@ -386,7 +398,7 @@ func sensitiveValues(pc ProviderConfiguration) []string {
 // appendStrings appends the non-empty strings found in v, walking into
 // interfaces, pointers, map values, slices and arrays.
 func appendStrings(values []string, v reflect.Value) []string {
-	switch v.Kind() { //nolint:exhaustive // other kinds hold no strings
+	switch v.Kind() { //nolint:exhaustive // struct fields come from the main.tf.json form in sensitiveValues; other kinds hold no strings
 	case reflect.String:
 		if s := v.String(); s != "" {
 			values = append(values, s)
@@ -401,9 +413,24 @@ func appendStrings(values []string, v reflect.Value) []string {
 			values = appendStrings(values, iter.Value())
 		}
 	case reflect.Slice, reflect.Array:
-		for i := range v.Len() {
-			values = appendStrings(values, v.Index(i))
+		values = appendElements(values, v)
+	}
+	return values
+}
+
+// appendElements appends the strings found in the elements of the slice or
+// array v. A byte slice or array counts as one string.
+func appendElements(values []string, v reflect.Value) []string {
+	if v.Type().Elem().Kind() == reflect.Uint8 {
+		b := make([]byte, v.Len())
+		reflect.Copy(reflect.ValueOf(b), v)
+		if len(b) > 0 {
+			values = append(values, string(b))
 		}
+		return values
+	}
+	for i := range v.Len() {
+		values = appendStrings(values, v.Index(i))
 	}
 	return values
 }

@@ -6,6 +6,7 @@ package terraform
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,6 +212,32 @@ func TestWorkspaceStoreGetImportIDFnStateVsTerraformID(t *testing.T) {
 	}
 }
 
+// filterTestRegion is embedded in filterTestCredentials, so its field is
+// promoted into the credentials object in main.tf.json.
+type filterTestRegion struct {
+	Region string `json:"region"`
+}
+
+type filterTestKey struct {
+	Key string `json:"key"`
+}
+
+type filterTestCredentials struct {
+	filterTestRegion
+	Token  string         `json:"token"`
+	Nested filterTestKey  `json:"nested"`
+	Ptr    *filterTestKey `json:"ptr"`
+	Hidden string         `json:"-"`
+	hidden string
+}
+
+// filterTestRef is a string that main.tf.json holds in another form.
+type filterTestRef string
+
+func (r filterTestRef) MarshalJSON() ([]byte, error) {
+	return json.Marshal("vault:" + string(r))
+}
+
 func TestFilterSensitiveInformation(t *testing.T) {
 	type args struct {
 		configuration ProviderConfiguration
@@ -320,6 +347,58 @@ func TestFilterSensitiveInformation(t *testing.T) {
 				out: "Authorization: Bearer fake-secret",
 			},
 			want: "Authorization: REDACTED",
+		},
+		"StructFields": {
+			reason: "Struct fields that main.tf.json holds, including nested, pointed-to and embedded ones, should be redacted; fields it leaves out should not.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"credentials": filterTestCredentials{
+						filterTestRegion: filterTestRegion{Region: "fake-region"},
+						Token:            "fake-struct-token",
+						Nested:           filterTestKey{Key: "fake-nested-key"},
+						Ptr:              &filterTestKey{Key: "fake-pointed-key"},
+						Hidden:           "fake-hidden",
+						hidden:           "fake-unexported",
+					},
+				},
+				out: `{"credentials":{"region":"fake-region","token":"fake-struct-token","nested":{"key":"fake-nested-key"},"ptr":{"key":"fake-pointed-key"}}} fake-hidden fake-unexported`,
+			},
+			want: `{"credentials":{"region":"REDACTED","token":"REDACTED","nested":{"key":"REDACTED"},"ptr":{"key":"REDACTED"}}} fake-hidden fake-unexported`,
+		},
+		"ByteSlice": {
+			reason: "A []byte value should be redacted raw and in the base64 form main.tf.json holds it in.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"certificate": []byte("fake-certificate"),
+					"nested":      []any{map[string]any{"key": []byte("fake-nested-bytes")}},
+				},
+				out: "fake-certificate ZmFrZS1jZXJ0aWZpY2F0ZQ== fake-nested-bytes ZmFrZS1uZXN0ZWQtYnl0ZXM=",
+			},
+			want: "REDACTED REDACTED REDACTED REDACTED",
+		},
+		"ByteArray": {
+			reason: "A byte array value should be redacted as the string it holds.",
+			args: args{
+				configuration: ProviderConfiguration{"pin": [11]byte([]byte("fake-pinned"))},
+				out:           "pin fake-pinned",
+			},
+			want: "pin REDACTED",
+		},
+		"OwnJSONEncoding": {
+			reason: "A value with its own JSON encoding should be redacted raw and in the form main.tf.json holds it in.",
+			args: args{
+				configuration: ProviderConfiguration{"ref": filterTestRef("fake-reference")},
+				out:           `fake-reference {"ref":"vault:fake-reference"}`,
+			},
+			want: `REDACTED {"ref":"REDACTED"}`,
+		},
+		"RawJSON": {
+			reason: "A json.RawMessage value should be redacted as main.tf.json holds it, and so should the strings inside it.",
+			args: args{
+				configuration: ProviderConfiguration{"extra": json.RawMessage(`{"token":"fake-raw-token"}`)},
+				out:           `{"extra":{"token":"fake-raw-token"}} token fake-raw-token`,
+			},
+			want: `{"extra":REDACTED} token REDACTED`,
 		},
 		"RepeatedValue": {
 			reason: "Every occurrence of a value should be redacted.",
