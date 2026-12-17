@@ -170,9 +170,13 @@ func copySchema(s *schema.Schema) *schema.Schema {
 }
 
 // copyResource returns a copy of r with its own Schema map.
-// The copy shares the field schemas with r.
+// The copy shares the field schemas with r. A nil Schema stays nil,
+// so that traversers still read SchemaFunc.
 func copyResource(r *schema.Resource) *schema.Resource {
 	c := *r
+	if r.Schema == nil {
+		return &c
+	}
 	c.Schema = make(map[string]*schema.Schema, len(r.Schema))
 	for k, v := range r.Schema {
 		c.Schema[k] = v

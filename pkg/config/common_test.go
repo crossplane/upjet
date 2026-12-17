@@ -743,3 +743,21 @@ func TestMoveToStatusMissingPath(t *testing.T) {
 		t.Error("MoveToStatus(r, \"rule.nope\"): copied the rule block, want it shared as before")
 	}
 }
+
+// TestMoveToStatusSchemaFunc checks that MoveToStatus keeps a nil Schema
+// in a copied block. Traversers read SchemaFunc only when Schema is nil,
+// so an empty map would hide the block's fields.
+func TestMoveToStatusSchemaFunc(t *testing.T) {
+	fn := func() map[string]*schema.Schema {
+		return map[string]*schema.Schema{"name": {Type: schema.TypeString, Optional: true}}
+	}
+	r := &schema.Resource{Schema: map[string]*schema.Schema{
+		"rule": {Type: schema.TypeList, Optional: true, Elem: &schema.Resource{SchemaFunc: fn}},
+	}}
+
+	MoveToStatus(r, "rule")
+
+	if el := r.Schema["rule"].Elem.(*schema.Resource); el.Schema != nil {
+		t.Errorf("MoveToStatus(r, \"rule\"): rule block Schema = %v, want nil", el.Schema)
+	}
+}
