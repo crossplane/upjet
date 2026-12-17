@@ -27,6 +27,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -116,7 +118,12 @@ type terraformPluginFrameworkExternalClient struct {
 	params          map[string]any
 	planResponse    *tfprotov6.PlanResourceChangeResponse
 	plannedIdentity *tfprotov6.ResourceIdentityData
-	resourceSchema  rschema.Schema
+	// plannedPrivate is the provider-defined private state the last plan
+	// returned, sent back with the apply that carries out that plan.
+	plannedPrivate []byte
+	// kube persists the private state on the managed resource.
+	kube           client.Client
+	resourceSchema rschema.Schema
 	// the terraform value type associated with the resource schema
 	resourceValueTerraformType tftypes.Type
 	// configured value for the resource in terraform type system
@@ -220,6 +227,7 @@ func (c *TerraformPluginFrameworkConnector) Connect(ctx context.Context, mg xpre
 		resourceTerraformConfigValue: resourceConfigTFValue,
 		observationMode:              c.observationMode,
 		isManagementPoliciesEnabled:  c.isManagementPoliciesEnabled,
+		kube:                         c.kube,
 	}, nil
 }
 
@@ -308,7 +316,9 @@ func (c *TerraformPluginFrameworkConnector) ReconstructFrameworkTerraformState(c
 		if err != nil {
 			return terraform.Setup{}, nil, rschema.Schema{}, tftypes.Value{}, errors.Wrap(err, "cannot construct dynamic value for TF state")
 		}
-		opTracker.SetReconstructedFrameworkTFState(tfStateDynamicValue)
+		// The private state belongs to the state, so it is restored from the
+		// annotation it is persisted in along with it.
+		opTracker.SetReconstructedFrameworkTFStateWithPrivate(tfStateDynamicValue, privateFromAnnotation(tr))
 	}
 
 	return ts, params, resourceSchema, resourceConfigTFValue, nil
@@ -479,6 +489,7 @@ func (n *terraformPluginFrameworkExternalClient) getDiffPlanResponse(ctx context
 		PriorState:       n.opTracker.GetFrameworkTFState(),
 		Config:           &tfConfigDynamicVal,
 		ProposedNewState: &tfProposedStateDynamicVal,
+		PriorPrivate:     n.opTracker.GetFrameworkPrivate(),
 	}
 	if n.supportsIdentity() {
 		prcReq.PriorIdentity = n.opTracker.GetFrameworkIdentity()
@@ -507,6 +518,7 @@ func (n *terraformPluginFrameworkExternalClient) getDiffPlanResponse(ctx context
 	if n.supportsIdentity() {
 		n.plannedIdentity = planResponse.PlannedIdentity
 	}
+	n.plannedPrivate = planResponse.PlannedPrivate
 
 	return planResponse, n.filteredDiffExists(ctx, rawDiff), nil
 }
@@ -654,7 +666,8 @@ func nullCollectionsAsEmptyInPath(p *tftypes.AttributePath) (*tftypes.AttributeP
 }
 
 // recoverExternalName tries to extract the externalname from the current TF state
-// and sets it to the runtime MR object. Returns whether the externalname is changed.
+// and sets it to the runtime MR object, together with the private state of the
+// TF state. Returns whether the externalname is changed.
 func (n *terraformPluginFrameworkExternalClient) recoverExternalName(mg xpresource.Managed) (isChanged bool) {
 	if !n.opTracker.HasFrameworkTFState() || meta.GetExternalName(mg) != "" {
 		return false
@@ -672,10 +685,18 @@ func (n *terraformPluginFrameworkExternalClient) recoverExternalName(mg xpresour
 		return false
 	}
 	changed, err := n.setExternalName(mg, tfStateMap)
-	if err != nil {
+	if err != nil || !changed {
 		return false
 	}
-	return changed
+	// Record the private state of the partial state together with the
+	// external name, so that the managed reconciler saves both in the same
+	// update. As in Create, a private state that does not fit is not an
+	// error here: it would keep the external name from being saved. The
+	// next Observe reports it.
+	if _, err := setPrivateAnnotation(mg, n.opTracker.GetFrameworkPrivate()); err != nil {
+		n.logger.Debug("Cannot record the Terraform private state on the managed resource", "error", err)
+	}
+	return true
 }
 
 // hasResourceNotFoundDiagnostic checks whether supplied TF ReadResource diagnostics
@@ -723,6 +744,7 @@ func (n *terraformPluginFrameworkExternalClient) readState(ctx context.Context) 
 	readRequest := &tfprotov6.ReadResourceRequest{
 		TypeName:     n.config.Name,
 		CurrentState: n.opTracker.GetFrameworkTFState(),
+		Private:      n.opTracker.GetFrameworkPrivate(),
 	}
 	if n.supportsIdentity() {
 		readRequest.CurrentIdentity = n.opTracker.GetFrameworkIdentity()
@@ -762,6 +784,7 @@ func (n *terraformPluginFrameworkExternalClient) readState(ctx context.Context) 
 			return tftypes.Value{}, errors.Wrap(err, "cannot create nil dynamic value")
 		}
 		n.opTracker.SetFrameworkTFState(&nildynamicValue)
+		n.opTracker.SetFrameworkPrivate(nil)
 		if n.supportsIdentity() {
 			n.opTracker.SetFrameworkIdentity(nil)
 		}
@@ -773,6 +796,13 @@ func (n *terraformPluginFrameworkExternalClient) readState(ctx context.Context) 
 		return tftypes.Value{}, errors.Wrap(err, "cannot unmarshal state value")
 	}
 	n.opTracker.SetFrameworkTFState(readResponse.NewState)
+	// A resource that is gone has no private state; for one that exists,
+	// keep what the provider returned, as Terraform does.
+	if tfStateValue.IsNull() {
+		n.opTracker.SetFrameworkPrivate(nil)
+	} else {
+		n.opTracker.SetFrameworkPrivate(readResponse.Private)
+	}
 	if n.supportsIdentity() {
 		n.opTracker.SetFrameworkIdentity(readResponse.NewIdentity)
 	}
@@ -827,10 +857,32 @@ func (n *terraformPluginFrameworkExternalClient) Observe(ctx context.Context, mg
 					return managed.ExternalObservation{}, errors.Wrap(err, "cannot create nil dynamic value")
 				}
 				n.opTracker.SetFrameworkTFState(&nildynamicValue)
+				n.opTracker.SetFrameworkPrivate(nil)
 				if n.supportsIdentity() {
 					n.opTracker.SetFrameworkIdentity(nil)
 				}
 			}
+		}
+	}
+
+	switch {
+	case !resourceExists:
+		// Only record the removal: the managed reconciler saves it before it
+		// calls Create, and not if it waits for a resource it has just created,
+		// which an eventually consistent API may not return yet.
+		if _, err := setPrivateAnnotation(mg, nil); err != nil {
+			return managed.ExternalObservation{}, err
+		}
+	default:
+		// Persist before the plan, so that a failing plan does not keep a new
+		// private state from being saved. Also for a resource that is being
+		// deleted, so that a restart during the deletion does not lose it,
+		// but without failing: that would keep Delete from being called.
+		if err := n.persistPrivate(ctx, mg); err != nil {
+			if !meta.WasDeleted(mg) {
+				return managed.ExternalObservation{}, err
+			}
+			n.logger.Debug("Cannot save the Terraform private state of a resource that is being deleted", "error", err)
 		}
 	}
 
@@ -974,10 +1026,11 @@ func (n *terraformPluginFrameworkExternalClient) Create(ctx context.Context, mg 
 	}
 
 	applyRequest := &tfprotov6.ApplyResourceChangeRequest{
-		TypeName:     n.config.Name,
-		PriorState:   n.opTracker.GetFrameworkTFState(),
-		PlannedState: n.planResponse.PlannedState,
-		Config:       &tfConfigDynamicVal,
+		TypeName:       n.config.Name,
+		PriorState:     n.opTracker.GetFrameworkTFState(),
+		PlannedState:   n.planResponse.PlannedState,
+		Config:         &tfConfigDynamicVal,
+		PlannedPrivate: n.plannedPrivate,
 	}
 	if n.supportsIdentity() {
 		applyRequest.PlannedIdentity = n.plannedIdentity
@@ -995,7 +1048,9 @@ func (n *terraformPluginFrameworkExternalClient) Create(ctx context.Context, mg 
 		// non-deterministic identifiers (generated by the external service).
 		// In the following reconciles, this helps to track the external
 		// resource, rather than try to recreate that might cause leaking.
+		// The private state belongs to that partial state, so keep it too.
 		n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+		n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 		// note: do not store returned TF Framework Identity here.
 		// https://github.com/crossplane-contrib/provider-upjet-aws/issues/2135
 		// The returned TF identity might be partial/garbage (missing some fields).
@@ -1025,12 +1080,21 @@ func (n *terraformPluginFrameworkExternalClient) Create(ctx context.Context, mg 
 	}
 
 	n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+	n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 	if n.supportsIdentity() {
 		n.opTracker.SetFrameworkIdentity(applyResponse.NewIdentity)
 	}
 
 	if _, err := n.setExternalName(mg, stateValueMap); err != nil {
 		return managed.ExternalCreation{}, errors.Wrapf(err, "failed to set the external-name of the managed resource during create")
+	}
+	// Record the private state together with the external name, so that the
+	// managed reconciler persists both with the critical annotations right
+	// after the create. A private state that does not fit is not an error
+	// here: the resource has been created, and failing now would lose the
+	// external name. The next Observe reports it.
+	if _, err := setPrivateAnnotation(mg, applyResponse.Private); err != nil {
+		n.logger.Debug("Cannot record the Terraform private state on the managed resource", "error", err)
 	}
 	// we get the connection details from the observed state before
 	// the conversion because the sensitive paths assume the native Terraform
@@ -1091,10 +1155,11 @@ func (n *terraformPluginFrameworkExternalClient) Update(ctx context.Context, mg 
 	}
 
 	applyRequest := &tfprotov6.ApplyResourceChangeRequest{
-		TypeName:     n.config.Name,
-		PriorState:   n.opTracker.GetFrameworkTFState(),
-		PlannedState: n.planResponse.PlannedState,
-		Config:       &tfConfigDynamicVal,
+		TypeName:       n.config.Name,
+		PriorState:     n.opTracker.GetFrameworkTFState(),
+		PlannedState:   n.planResponse.PlannedState,
+		Config:         &tfConfigDynamicVal,
+		PlannedPrivate: n.plannedPrivate,
 	}
 	if n.supportsIdentity() {
 		applyRequest.PlannedIdentity = n.plannedIdentity
@@ -1106,9 +1171,18 @@ func (n *terraformPluginFrameworkExternalClient) Update(ctx context.Context, mg 
 	}
 	metrics.ExternalAPITime.WithLabelValues("update").Observe(time.Since(start).Seconds())
 	if fatalDiags := getFatalDiagnostics(applyResponse.Diagnostics); fatalDiags != nil {
+		// A failed update may have changed the external resource. Keep a
+		// (partial) state the provider returns together with its private
+		// state, as Create does, so that the next read gets a pair the
+		// provider returned. Without a state, keep the prior pair.
+		if n.hasPartialState(applyResponse.NewState) {
+			n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+			n.opTracker.SetFrameworkPrivate(applyResponse.Private)
+		}
 		return managed.ExternalUpdate{}, errors.Wrap(fatalDiags, "resource update call returned error diags")
 	}
 	n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+	n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 	if n.supportsIdentity() {
 		n.opTracker.SetFrameworkIdentity(applyResponse.NewIdentity)
 	}
@@ -1171,6 +1245,9 @@ func (n *terraformPluginFrameworkExternalClient) Delete(ctx context.Context, _ x
 		PriorState:   n.opTracker.GetFrameworkTFState(),
 		PlannedState: &plannedState,
 		Config:       &tfConfigDynamicVal,
+		// A delete is not planned, so, like Terraform, send the stored
+		// private state as the planned one.
+		PlannedPrivate: n.opTracker.GetFrameworkPrivate(),
 		// PlannedIdentity is intentionally nil for delete: the planned state is
 		// null (resource is going away) so there is no planned identity. Passing
 		// the update-plan identity stored in n.plannedIdentity would be stale
@@ -1183,6 +1260,14 @@ func (n *terraformPluginFrameworkExternalClient) Delete(ctx context.Context, _ x
 	}
 	metrics.ExternalAPITime.WithLabelValues("delete").Observe(time.Since(start).Seconds())
 	if fatalDiags := getFatalDiagnostics(applyResponse.Diagnostics); fatalDiags != nil {
+		// A provider can change the private state when a delete fails, for
+		// example to remember an operation that is still running. Keep a state
+		// it returns together with its private state, as Update does, so that
+		// the retry gets them.
+		if n.hasPartialState(applyResponse.NewState) {
+			n.opTracker.SetFrameworkTFState(applyResponse.NewState)
+			n.opTracker.SetFrameworkPrivate(applyResponse.Private)
+		}
 		return managed.ExternalDelete{}, errors.Wrap(fatalDiags, "resource deletion call returned error diags")
 	}
 	n.opTracker.SetFrameworkTFState(applyResponse.NewState)
@@ -1193,6 +1278,11 @@ func (n *terraformPluginFrameworkExternalClient) Delete(ctx context.Context, _ x
 	newStateAfterApplyVal, err := applyResponse.NewState.Unmarshal(n.resourceValueTerraformType)
 	if err != nil {
 		return managed.ExternalDelete{}, errors.Wrap(err, "cannot unmarshal state after deletion")
+	}
+	if newStateAfterApplyVal.IsNull() {
+		n.opTracker.SetFrameworkPrivate(nil)
+	} else {
+		n.opTracker.SetFrameworkPrivate(applyResponse.Private)
 	}
 	// mark the resource as logically deleted if the TF call clears the state
 	n.opTracker.SetDeleted(newStateAfterApplyVal.IsNull())
@@ -1209,6 +1299,88 @@ func (n *terraformPluginFrameworkExternalClient) setExternalName(mg xpresource.M
 	// we have to make sure the newly set external-name is recorded
 	meta.SetExternalName(mg, newName)
 	return oldName != newName, nil
+}
+
+// hasPartialState reports whether the given state returned with a failed
+// apply is a non-null, fully known state that can be kept. A provider can
+// save the planned state and then fail, so the state may contain unknown
+// values, which a later Observe cannot convert.
+func (n *terraformPluginFrameworkExternalClient) hasPartialState(state *tfprotov6.DynamicValue) bool {
+	if state == nil {
+		return false
+	}
+	v, err := state.Unmarshal(n.resourceValueTerraformType)
+	return err == nil && !v.IsNull() && v.IsFullyKnown()
+}
+
+// privateFromAnnotation returns the Terraform provider-defined private state
+// persisted on the given object, or nil if it has none.
+func privateFromAnnotation(o metav1.Object) []byte {
+	if p := o.GetAnnotations()[resource.AnnotationKeyPrivateRawAttribute]; p != "" {
+		return []byte(p)
+	}
+	return nil
+}
+
+// setPrivateAnnotation records the given Terraform provider-defined private
+// state in the resource.AnnotationKeyPrivateRawAttribute annotation of the
+// given object, removing the annotation for an empty private state, and
+// reports whether the annotations changed. It returns an error and leaves the
+// object unchanged if the annotations would exceed the size Kubernetes allows.
+func setPrivateAnnotation(o metav1.Object, private []byte) (bool, error) {
+	if o.GetAnnotations()[resource.AnnotationKeyPrivateRawAttribute] == string(private) {
+		return false, nil
+	}
+	annotations := maps.Clone(o.GetAnnotations())
+	if annotations == nil {
+		annotations = make(map[string]string, 1)
+	}
+	if len(private) == 0 {
+		delete(annotations, resource.AnnotationKeyPrivateRawAttribute)
+	} else {
+		annotations[resource.AnnotationKeyPrivateRawAttribute] = string(private)
+	}
+	if err := apivalidation.ValidateAnnotationsSize(annotations); err != nil {
+		return false, errors.Wrapf(err, "cannot store the Terraform private state of %d bytes in the %q annotation", len(private), resource.AnnotationKeyPrivateRawAttribute)
+	}
+	o.SetAnnotations(annotations)
+	return true, nil
+}
+
+// persistPrivate patches the private state the operation tracker holds into
+// the managed resource's resource.AnnotationKeyPrivateRawAttribute
+// annotation, so that it survives a restart. It writes only if the value
+// changed, and only that annotation, so it does not depend on the managed
+// reconciler updating the resource, which it doesn't after an asynchronous
+// operation or without the LateInitialize management policy. Nothing is
+// persisted when observing the local state, which is never a reconcile.
+func (n *terraformPluginFrameworkExternalClient) persistPrivate(ctx context.Context, mg xpresource.Managed) error {
+	if n.observationMode == UseLocalState {
+		return nil
+	}
+	private := n.opTracker.GetFrameworkPrivate()
+	patched, ok := mg.DeepCopyObject().(xpresource.Managed)
+	if !ok {
+		return errors.New("cannot copy the managed resource")
+	}
+	if changed, err := setPrivateAnnotation(patched, private); err != nil || !changed {
+		return err
+	}
+	// The optimistic lock limits the change to the annotation, so that the
+	// new resource version can be taken over below without hiding a
+	// concurrent change from the managed reconciler's later writes.
+	patch := client.MergeFromWithOptions(mg, client.MergeFromWithOptimisticLock{})
+	if err := n.kube.Patch(ctx, patched, patch); err != nil {
+		return errors.Wrap(client.IgnoreNotFound(err), "cannot persist the Terraform private state on the managed resource")
+	}
+	// Take over only the annotation and the resource version: mg also holds
+	// the changes this reconcile has not written yet, such as the
+	// observation, which the patch response does not have.
+	if _, err := setPrivateAnnotation(mg, private); err != nil {
+		return err
+	}
+	mg.SetResourceVersion(patched.GetResourceVersion())
+	return nil
 }
 
 // tfValueToGoValue converts a given tftypes.Value to Go-native any type.
