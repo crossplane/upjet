@@ -62,6 +62,7 @@ func (c *TerraformPluginSDKAsyncConnector) Connect(ctx context.Context, mg xpres
 		terraformPluginSDKExternal: ec.(*terraformPluginSDKExternal),
 		callback:                   c.callback,
 		eventHandler:               c.eventHandler,
+		kube:                       c.kube,
 	}, nil
 }
 
@@ -111,6 +112,7 @@ type terraformPluginSDKAsyncExternal struct {
 	*terraformPluginSDKExternal
 	callback     CallbackProvider
 	eventHandler *handler.EventHandler
+	kube         client.Client
 }
 
 type CallbackFn func(error, context.Context) error
@@ -125,7 +127,11 @@ func (n *terraformPluginSDKAsyncExternal) Observe(ctx context.Context, mg xpreso
 	}
 	n.opTracker.LastOperation.Clear(true)
 
+	before := cloneAnnotations(mg)
 	o, err := n.terraformPluginSDKExternal.Observe(ctx, mg)
+	if pErr := persistChangedAnnotations(ctx, n.kube, mg, before); pErr != nil {
+		n.logger.Info("Cannot persist annotations changed by Observe", "error", pErr.Error())
+	}
 	// clear any previously reported LastAsyncOperation error condition here,
 	// because there are no pending updates on the existing resource and it's
 	// not scheduled to be deleted.
@@ -154,12 +160,16 @@ func (n *terraformPluginSDKAsyncExternal) Create(_ context.Context, mg xpresourc
 		// first, because the finishing operations report the panic error,
 		// if any.
 		var ph panicHandler
+		before := cloneAnnotations(mgCopy)
 		defer cancel()
 		defer func() { // Finishing operations
 			currentErr := n.opTracker.LastOperation.Error()
 			err := tferrors.NewAsyncCreateFailed(ph.err)
 			n.opTracker.LastOperation.SetError(err)
 			n.opTracker.logger.Debug("Async create ended.", "error", err, "tfID", n.opTracker.GetTfID())
+			if pErr := persistChangedAnnotations(ctx, n.kube, mgCopy, before); pErr != nil {
+				n.opTracker.logger.Info("Cannot persist annotations changed by async create", "error", pErr.Error())
+			}
 
 			n.opTracker.LastOperation.MarkEnd()
 			name := types.NamespacedName{
@@ -200,12 +210,16 @@ func (n *terraformPluginSDKAsyncExternal) Update(_ context.Context, mg xpresourc
 		// first, because the finishing operations report the panic error,
 		// if any.
 		var ph panicHandler
+		before := cloneAnnotations(mgCopy)
 		defer cancel()
 		defer func() { // Finishing operations
 			currentErr := n.opTracker.LastOperation.Error()
 			err := tferrors.NewAsyncUpdateFailed(ph.err)
 			n.opTracker.LastOperation.SetError(err)
 			n.opTracker.logger.Debug("Async update ended.", "error", err, "tfID", n.opTracker.GetTfID())
+			if pErr := persistChangedAnnotations(ctx, n.kube, mgCopy, before); pErr != nil {
+				n.opTracker.logger.Info("Cannot persist annotations changed by async update", "error", pErr.Error())
+			}
 
 			n.opTracker.LastOperation.MarkEnd()
 			name := types.NamespacedName{
