@@ -621,18 +621,9 @@ func (n *terraformPluginSDKExternal) Observe(ctx context.Context, mg xpresource.
 		diffState.RawState = cty.NullVal(n.config.TerraformResource.CoreConfigSchema().ImpliedType())
 	}
 
-	n.instanceDiff = nil
-	policySet := sets.New[xpv2.ManagementAction](mg.(resource.Terraformed).GetManagementPolicies()...)
-	observeOnlyPolicy := sets.New(xpv2.ManagementActionObserve)
-	isObserveOnlyPolicy := policySet.Equal(observeOnlyPolicy)
-	if !isObserveOnlyPolicy || !n.isManagementPoliciesEnabled {
-		n.instanceDiff, err = n.getResourceDataDiff(mg.(resource.Terraformed), ctx, diffState, resourceExists)
-		if err != nil {
-			return managed.ExternalObservation{}, errors.Wrap(err, "cannot compute the instance diff")
-		}
-	}
-	if n.instanceDiff == nil {
-		n.instanceDiff = tf.NewInstanceDiff()
+	n.instanceDiff, err = n.getResourceDataDiff(mg.(resource.Terraformed), ctx, diffState, resourceExists)
+	if err != nil {
+		return managed.ExternalObservation{}, errors.Wrap(err, "cannot compute the instance diff")
 	}
 
 	hasDiff := !n.instanceDiff.Empty()
@@ -668,7 +659,8 @@ func (n *terraformPluginSDKExternal) Observe(ctx context.Context, mg xpresource.
 			return managed.ExternalObservation{}, errors.Wrap(err, "cannot marshal the attributes of the new state for late-initialization")
 		}
 
-		policyHasLateInit := policySet.HasAny(xpv2.ManagementActionLateInitialize, xpv2.ManagementActionAll)
+		policyHasLateInit := sets.New[xpv2.ManagementAction](mg.(resource.Terraformed).GetManagementPolicies()...).
+			HasAny(xpv2.ManagementActionLateInitialize, xpv2.ManagementActionAll)
 		if policyHasLateInit {
 			specUpdateRequired, err = mg.(resource.Terraformed).LateInitialize(buff)
 			if err != nil {
