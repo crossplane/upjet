@@ -588,6 +588,7 @@ type Resource struct {
 
 	// InitializerFns specifies the initializer functions to be used
 	// for this Resource.
+	// Each initializer must save any changes it makes to the managed resource.
 	InitializerFns []NewInitializerFn
 
 	// OperationTimeouts allows configuring resource operation timeouts.
