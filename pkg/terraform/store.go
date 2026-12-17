@@ -381,7 +381,9 @@ func (ts Setup) filterSensitiveInformation(s string) string {
 // struct fields, such as credentials under a list of objects or a map of
 // headers. It collects each value as the configuration holds it and as
 // main.tf.json holds it, where []byte values are base64 encoded and values
-// with their own JSON encoding use it.
+// with their own JSON encoding use it. The configuration must not contain a
+// cycle: WriteMainTF encodes it with json.JSParser before any command whose
+// output is filtered, and that encoding cannot handle one either.
 func sensitiveValues(pc ProviderConfiguration) []string {
 	values := appendStrings(nil, reflect.ValueOf(pc))
 	// The same encoding as WriteMainTF. If it fails, there is no main.tf.json
