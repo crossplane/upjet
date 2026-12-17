@@ -238,6 +238,19 @@ func (r filterTestRef) MarshalJSON() ([]byte, error) {
 	return json.Marshal("vault:" + string(r))
 }
 
+// filterTestOctet is a defined byte type, as a provider may use one.
+type filterTestOctet uint8
+
+// filterTestEmbedded is unexported but embedded, so its exported field is
+// still promoted into main.tf.json.
+type filterTestEmbedded struct {
+	Account string `json:"account"`
+}
+
+type filterTestWithEmbedded struct {
+	filterTestEmbedded
+}
+
 func TestFilterSensitiveInformation(t *testing.T) {
 	type args struct {
 		configuration ProviderConfiguration
@@ -399,6 +412,64 @@ func TestFilterSensitiveInformation(t *testing.T) {
 				out:           `{"extra":{"token":"fake-raw-token"}} token fake-raw-token`,
 			},
 			want: `{"extra":REDACTED} token REDACTED`,
+		},
+		"DefinedByteElements": {
+			reason: "Slices and arrays of a defined byte type, including empty ones, should be redacted as strings without panicking.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"slice": []filterTestOctet{'f', 'a', 'k', 'e', '-', 'o', 'c', 't', 'e', 't', 's'},
+					"array": [9]filterTestOctet{'f', 'a', 'k', 'e', '-', 'p', 'a', 'i', 'r'},
+					"empty": []filterTestOctet{},
+				},
+				out: "fake-octets fake-pair",
+			},
+			want: "REDACTED REDACTED",
+		},
+		"StructFieldsWithoutJSONForm": {
+			reason: "Struct fields should be redacted even when the configuration has no main.tf.json form, e.g. because a value cannot be encoded.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"credentials": filterTestCredentials{Token: "fake-struct-token"},
+					"events":      make(chan int),
+				},
+				out: "token fake-struct-token",
+			},
+			want: "token REDACTED",
+		},
+		"OutOfRangeNumber": {
+			reason: "A number that does not fit a float64 should not stop the main.tf.json form from being collected.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"certificate": []byte("fake-certificate"),
+					"limit":       json.Number("1e999"),
+				},
+				out: `{"certificate":"ZmFrZS1jZXJ0aWZpY2F0ZQ==","limit":1e999}`,
+			},
+			want: `{"certificate":"REDACTED","limit":REDACTED}`,
+		},
+		"EmbeddedUnexportedStruct": {
+			reason: "Fields promoted from an unexported embedded struct reach main.tf.json and should be redacted.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"identity": filterTestWithEmbedded{filterTestEmbedded: filterTestEmbedded{Account: "fake-account"}},
+				},
+				out: `{"identity":{"account":"fake-account"}}`,
+			},
+			want: `{"identity":{"account":"REDACTED"}}`,
+		},
+		"NilValues": {
+			reason: "Nil maps, slices, pointers and interfaces should not alter the output or panic.",
+			args: args{
+				configuration: ProviderConfiguration{
+					"map":     map[string]string(nil),
+					"slice":   []string(nil),
+					"pointer": (*filterTestKey)(nil),
+					"any":     nil,
+					"struct":  filterTestCredentials{},
+				},
+				out: "unchanged",
+			},
+			want: "unchanged",
 		},
 		"RepeatedValue": {
 			reason: "Every occurrence of a value should be redacted.",

@@ -5,6 +5,7 @@
 package terraform
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -376,19 +377,23 @@ func (ts Setup) filterSensitiveInformation(s string) string {
 }
 
 // sensitiveValues returns the distinct non-empty string values of the
-// provider configuration, including the ones nested in blocks, lists and maps,
-// such as credentials under a list of objects or a map of headers. It collects
-// each value as the configuration holds it and as main.tf.json holds it, where
-// struct fields follow their json tags, []byte values are base64 encoded and
-// values with their own JSON encoding use it.
+// provider configuration, including the ones nested in blocks, lists, maps and
+// struct fields, such as credentials under a list of objects or a map of
+// headers. It collects each value as the configuration holds it and as
+// main.tf.json holds it, where []byte values are base64 encoded and values
+// with their own JSON encoding use it.
 func sensitiveValues(pc ProviderConfiguration) []string {
 	values := appendStrings(nil, reflect.ValueOf(pc))
 	// The same encoding as WriteMainTF. If it fails, there is no main.tf.json
-	// to quote, and the raw values above are all the output can contain.
+	// to quote, and the values above are all the output can contain.
 	if raw, err := json.JSParser.Marshal(pc); err == nil {
+		dec := json.JSParser.NewDecoder(bytes.NewReader(raw))
+		// Numbers stay json.Number, so one that does not fit a float64 cannot
+		// fail the decoding, and appendJSONStrings skips them.
+		dec.UseNumber()
 		var doc any
-		if err := json.JSParser.Unmarshal(raw, &doc); err == nil {
-			values = appendStrings(values, reflect.ValueOf(doc))
+		if err := dec.Decode(&doc); err == nil {
+			values = appendJSONStrings(values, doc)
 		}
 	}
 	slices.Sort(values)
@@ -396,9 +401,9 @@ func sensitiveValues(pc ProviderConfiguration) []string {
 }
 
 // appendStrings appends the non-empty strings found in v, walking into
-// interfaces, pointers, map values, slices and arrays.
+// interfaces, pointers, map values, slices, arrays and struct fields.
 func appendStrings(values []string, v reflect.Value) []string {
-	switch v.Kind() { //nolint:exhaustive // struct fields come from the main.tf.json form in sensitiveValues; other kinds hold no strings
+	switch v.Kind() { //nolint:exhaustive // other kinds hold no strings
 	case reflect.String:
 		if s := v.String(); s != "" {
 			values = append(values, s)
@@ -414,16 +419,20 @@ func appendStrings(values []string, v reflect.Value) []string {
 		}
 	case reflect.Slice, reflect.Array:
 		values = appendElements(values, v)
+	case reflect.Struct:
+		values = appendFields(values, v)
 	}
 	return values
 }
 
 // appendElements appends the strings found in the elements of the slice or
-// array v. A byte slice or array counts as one string.
+// array v. A slice or array of bytes, of any byte type, counts as one string.
 func appendElements(values []string, v reflect.Value) []string {
 	if v.Type().Elem().Kind() == reflect.Uint8 {
 		b := make([]byte, v.Len())
-		reflect.Copy(reflect.ValueOf(b), v)
+		for i := range b {
+			b[i] = byte(v.Index(i).Uint()) //nolint:gosec // the element kind is Uint8, so the value fits a byte
+		}
 		if len(b) > 0 {
 			values = append(values, string(b))
 		}
@@ -431,6 +440,47 @@ func appendElements(values []string, v reflect.Value) []string {
 	}
 	for i := range v.Len() {
 		values = appendStrings(values, v.Index(i))
+	}
+	return values
+}
+
+// appendFields appends the strings found in the fields of the struct v that
+// main.tf.json holds: exported fields not tagged json:"-", and the fields of
+// embedded structs, which JSON promotes even when the embedded type is
+// unexported.
+func appendFields(values []string, v reflect.Value) []string {
+	t := v.Type()
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.Tag.Get("json") == "-" {
+			continue
+		}
+		embeddedStruct := f.Anonymous && (f.Type.Kind() == reflect.Struct ||
+			f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct)
+		if !f.IsExported() && !embeddedStruct {
+			continue
+		}
+		values = appendStrings(values, v.Field(i))
+	}
+	return values
+}
+
+// appendJSONStrings appends the non-empty strings of a document decoded with
+// UseNumber, leaving out its numbers.
+func appendJSONStrings(values []string, doc any) []string {
+	switch d := doc.(type) {
+	case string:
+		if d != "" {
+			values = append(values, d)
+		}
+	case map[string]any:
+		for _, e := range d {
+			values = appendJSONStrings(values, e)
+		}
+	case []any:
+		for _, e := range d {
+			values = appendJSONStrings(values, e)
+		}
 	}
 	return values
 }
