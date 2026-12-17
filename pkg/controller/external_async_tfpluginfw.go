@@ -64,6 +64,7 @@ func (c *TerraformPluginFrameworkAsyncConnector) Connect(ctx context.Context, mg
 		terraformPluginFrameworkExternalClient: ec.(*terraformPluginFrameworkExternalClient),
 		callback:                               c.callback,
 		eventHandler:                           c.eventHandler,
+		kube:                                   c.kube,
 	}, nil
 }
 
@@ -111,6 +112,7 @@ type terraformPluginFrameworkAsyncExternalClient struct {
 	*terraformPluginFrameworkExternalClient
 	callback     CallbackProvider
 	eventHandler *handler.EventHandler
+	kube         client.Client
 }
 
 func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Context, mg xpresource.Managed) (managed.ExternalObservation, error) {
@@ -122,6 +124,7 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Contex
 		}, nil
 	}
 
+	before := cloneAnnotations(mg)
 	// When observing for the first time, just after an async create
 	// operation has finished, we check if the provider
 	// returns a partial state and try to extract the external name out of it.
@@ -149,14 +152,11 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Contex
 		if n.recoverExternalName(mg) {
 			defer n.opTracker.LastOperation.Clear(true)
 			n.logger.Debug("recovered external name from last failed async operation", "external-name", meta.GetExternalName(mg))
-			// TODO(erhan): ideally, the external-name update should be handled
-			// by a dedicated observation response at crossplane-runtime
-			// managed reconciler.
-			// We try to signal for an annotation update (not a status update)
-			// then requeue again (which will implicitly happen).
-			// so, we hackily return "late-initialized" to true.
-			// This might not work if the late initialization management policy
-			// is disabled.
+			if pErr := persistChangedAnnotations(ctx, n.kube, mg, before); pErr != nil {
+				n.logger.Info("Cannot persist annotations changed by Observe", "error", pErr.Error())
+			}
+			// Keep signaling late-initialized for backwards compatibility. The
+			// annotation update itself has already been persisted above.
 			return managed.ExternalObservation{
 				ResourceExists:          true,
 				ResourceUpToDate:        true,
@@ -167,6 +167,9 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Contex
 	n.opTracker.LastOperation.Clear(true)
 
 	o, err := n.terraformPluginFrameworkExternalClient.Observe(ctx, mg)
+	if pErr := persistChangedAnnotations(ctx, n.kube, mg, before); pErr != nil {
+		n.logger.Info("Cannot persist annotations changed by Observe", "error", pErr.Error())
+	}
 	// clear any previously reported LastAsyncOperation error condition here,
 	// because there are no pending updates on the existing resource and it's
 	// not scheduled to be deleted.
@@ -220,12 +223,16 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Create(_ context.Context, 
 		// first, because the finishing operations report the panic error,
 		// if any.
 		var ph panicHandler
+		before := cloneAnnotations(mgCopy)
 		defer cancel()
 		defer func() { // Finishing operations
 			currentErr := n.opTracker.LastOperation.Error()
 			err := tferrors.NewAsyncCreateFailed(ph.err)
 			n.opTracker.LastOperation.SetError(err)
 			n.opTracker.logger.Debug("Async create ended.", "error", err)
+			if pErr := persistChangedAnnotations(ctx, n.kube, mgCopy, before); pErr != nil {
+				n.opTracker.logger.Info("Cannot persist annotations changed by async create", "error", pErr.Error())
+			}
 
 			n.opTracker.LastOperation.MarkEnd()
 			name := types.NamespacedName{
@@ -266,12 +273,16 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Update(_ context.Context, 
 		// first, because the finishing operations report the panic error,
 		// if any.
 		var ph panicHandler
+		before := cloneAnnotations(mgCopy)
 		defer cancel()
 		defer func() { // Finishing operations
 			currentErr := n.opTracker.LastOperation.Error()
 			err := tferrors.NewAsyncUpdateFailed(ph.err)
 			n.opTracker.LastOperation.SetError(err)
 			n.opTracker.logger.Debug("Async update ended.", "error", err)
+			if pErr := persistChangedAnnotations(ctx, n.kube, mgCopy, before); pErr != nil {
+				n.opTracker.logger.Info("Cannot persist annotations changed by async update", "error", pErr.Error())
+			}
 
 			n.opTracker.LastOperation.MarkEnd()
 			name := types.NamespacedName{
