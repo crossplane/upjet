@@ -32,6 +32,10 @@ const (
 
 var parentheses = regexp.MustCompile(`\(([^)]+)\)`)
 
+// typeMarker matches the leading type that tfplugindocs writes, e.g. "(Set of String)".
+var typeMarker = regexp.MustCompile(`^\((String|Number|Boolean|Dynamic|Object|(List|Set|Map) of [A-Za-z ]+|(Attributes|Block)( (List|Set|Map))?)` +
+	`(, (Sensitive|Deprecated|Optional|Required|(Min|Max): \d+))*\)`)
+
 // Field represents a field that is built from the Terraform schema.
 // It contains the go field related information such as tags, field type, comment.
 type Field struct {
@@ -136,7 +140,7 @@ func NewField(g *Builder, cfg *config.Resource, r *resource, sch *schema.Schema,
 
 	var commentText string
 	docString := getDocString(cfg, f, tfPath)
-	if len(docString) > 0 {
+	if len(docString) > 0 && !sameText(docString, f.Schema.Description) {
 		commentText = docString + "\n"
 	}
 	commentText += f.Schema.Description
@@ -465,8 +469,9 @@ func (f *Field) isInit() bool {
 }
 
 func getDescription(s string) string {
-	// Remove dash
-	s = strings.TrimSpace(s)[strings.Index(s, "-")+1:]
+	// Remove the leading dash and type marker
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "-"))
+	s = typeMarker.ReplaceAllString(s, "")
 
 	// Remove 'Reqiured' || 'Optional' information
 	matches := parentheses.FindAllString(s, -1)
@@ -475,5 +480,13 @@ func getDescription(s string) string {
 			s = strings.ReplaceAll(s, m, "")
 		}
 	}
-	return strings.TrimSpace(s)
+	// A dash may also separate the removed marker from the text
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "- "))
+}
+
+// sameText reports whether two descriptions differ only in backticks or
+// surrounding space, which is how tfplugindocs copies the schema description.
+func sameText(a, b string) bool {
+	clean := func(s string) string { return strings.TrimSpace(strings.ReplaceAll(s, "`", "")) }
+	return clean(a) == clean(b)
 }
