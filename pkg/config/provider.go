@@ -211,6 +211,11 @@ type Provider struct {
 	// modify the Provider configuration based on the underlying Terraform
 	// resource schemas.
 	schemaTraversers []traverser.SchemaTraverser
+
+	// immutableFieldsAnnotation configures whether the Resources'
+	// ImmutableFields are filled from the Terraform schemas, so that the
+	// generated CRDs record them in their annotations.
+	immutableFieldsAnnotation bool
 }
 
 // ReferenceInjector injects cross-resource references across the resources
@@ -257,6 +262,21 @@ func WithTerraformPluginSDKIncludeList(l []string) ProviderOption {
 func WithTerraformPluginFrameworkIncludeList(l []string) ProviderOption {
 	return func(p *Provider) {
 		p.TerraformPluginFrameworkIncludeList = l
+	}
+}
+
+// WithImmutableFieldsAnnotation configures the Provider to record, on each
+// generated CRD, the spec.forProvider fields that cannot be changed without
+// Terraform replacing the external resource. The fields are read from
+// ForceNew in Terraform Plugin SDK schemas and from the RequiresReplace
+// plan modifiers in Terraform Plugin Framework schemas, and are written to
+// the CRD's metadata.annotations, so the CRD schema and the runtime behavior
+// do not change. For CLI-based resources, which are generated from the JSON
+// schema that has no ForceNew, the fields are read from the TerraformProvider
+// if one is configured.
+func WithImmutableFieldsAnnotation() ProviderOption {
+	return func(p *Provider) {
+		p.immutableFieldsAnnotation = true
 	}
 }
 
@@ -487,12 +507,41 @@ func NewProvider(schema []byte, prefix string, modulePath string, metadata []byt
 
 		}
 	}
+	if p.immutableFieldsAnnotation {
+		for name, r := range p.Resources {
+			if err := p.setImmutableFields(name, r); err != nil {
+				panic(errors.Wrapf(err, "cannot determine the immutable fields of the resource %q", name))
+			}
+		}
+	}
 	for i, refInjector := range p.refInjectors {
 		if err := refInjector.InjectReferences(p.Resources); err != nil {
 			panic(errors.Wrapf(err, "cannot inject references using the configured ReferenceInjector at index %d", i))
 		}
 	}
 	return p
+}
+
+// setImmutableFields fills the ImmutableFields of the given Resource from
+// its Terraform schema.
+func (p *Provider) setImmutableFields(name string, r *Resource) error {
+	if r.useTerraformPluginFrameworkClient {
+		f, err := frameworkImmutableFields(context.TODO(), name, r.TerraformPluginFrameworkResource)
+		if err != nil {
+			return err
+		}
+		r.ImmutableFields = f
+		return nil
+	}
+	sdkResource := r.TerraformResource
+	if p.TerraformProvider != nil && p.TerraformProvider.ResourcesMap[name] != nil {
+		// CLI-based resources are generated from the JSON schema, which
+		// does not carry ForceNew, so read it from the Go schema when the
+		// provider has one.
+		sdkResource = p.TerraformProvider.ResourcesMap[name]
+	}
+	r.ImmutableFields = sdkImmutableFields(sdkResource)
+	return nil
 }
 
 // AddResourceConfigurator adds resource specific configurators.
