@@ -519,6 +519,22 @@ func TestTerraformPluginSDKCreate(t *testing.T) {
 				obj: obj,
 			},
 		},
+		"RecoveredPanic": {
+			args: args{
+				r: mockResource{
+					ApplyFn: func(ctx context.Context, s *tf.InstanceState, d *tf.InstanceDiff, meta interface{}) (*tf.InstanceState, diag.Diagnostics) {
+						var nilPtr *string
+						_ = *nilPtr
+						return nil, nil
+					},
+				},
+				cfg: cfg,
+				obj: obj,
+			},
+			want: want{
+				err: errors.New("recovered from panic during create: runtime error: invalid memory address or nil pointer dereference"),
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -589,6 +605,20 @@ func TestTerraformPluginSDKDelete(t *testing.T) {
 				},
 				cfg: cfg,
 				obj: obj,
+			},
+		},
+		"RecoveredPanic": {
+			args: args{
+				r: mockResource{
+					ApplyFn: func(ctx context.Context, s *tf.InstanceState, d *tf.InstanceDiff, meta interface{}) (*tf.InstanceState, diag.Diagnostics) {
+						panic("boom")
+					},
+				},
+				cfg: cfg,
+				obj: obj,
+			},
+			want: want{
+				err: errors.New("recovered from panic during delete: boom"),
 			},
 		},
 	}
