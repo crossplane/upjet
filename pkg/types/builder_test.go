@@ -979,3 +979,61 @@ func TestBuildFieldTypeOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSensitiveCollectionFields(t *testing.T) {
+	type args struct {
+		scope CRDScope
+	}
+	type want struct {
+		forProvider  string
+		initProvider string
+	}
+	const (
+		xp     = "github.com/crossplane/crossplane/apis/v2/core/v2."
+		tags   = ` "json:\"headersSecretRef,omitempty\" tf:\"-\""; `
+		tokens = ` "json:\"tokensSecretRef,omitempty\" tf:\"-\""}`
+	)
+	cases := map[string]struct {
+		args
+		want
+	}{
+		"ClusterScoped": {
+			args: args{scope: CRDScopeCluster},
+			want: want{
+				forProvider:  "type example.Parameters struct{HeadersSecretRef *" + xp + "SecretReference" + tags + "TokensSecretRef *[]" + xp + "SecretKeySelector" + tokens,
+				initProvider: "type example.InitParameters struct{HeadersSecretRef *" + xp + "SecretReference" + tags + "TokensSecretRef *[]" + xp + "SecretKeySelector" + tokens,
+			},
+		},
+		"Namespaced": {
+			args: args{scope: CRDScopeNamespaced},
+			want: want{
+				forProvider:  "type example.Parameters struct{HeadersSecretRef *" + xp + "LocalSecretReference" + tags + "TokensSecretRef *[]" + xp + "LocalSecretKeySelector" + tokens,
+				initProvider: "type example.InitParameters struct{HeadersSecretRef *" + xp + "LocalSecretReference" + tags + "TokensSecretRef *[]" + xp + "LocalSecretKeySelector" + tokens,
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			elem := &schema.Schema{Type: schema.TypeString}
+			r := config.DefaultResource("test_resource", &schema.Resource{
+				Schema: map[string]*schema.Schema{
+					"headers": {Type: schema.TypeMap, Optional: true, Sensitive: true, Elem: elem},
+					"tokens":  {Type: schema.TypeList, Optional: true, Sensitive: true, Elem: elem},
+				},
+			}, nil, nil)
+			r.Kind = ""
+
+			g, err := NewBuilder(types.NewPackage("example", ""), tc.args.scope).Build(r)
+			if err != nil {
+				t.Fatalf("Build(...): unexpected error: %v", err)
+			}
+			got := want{
+				forProvider:  g.ForProviderType.Obj().String(),
+				initProvider: g.InitProviderType.Obj().String(),
+			}
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(want{})); diff != "" {
+				t.Errorf("Build(...): -want, +got:\n%s", diff)
+			}
+		})
+	}
+}

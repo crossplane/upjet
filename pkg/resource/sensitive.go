@@ -363,7 +363,7 @@ func storeSensitiveData(ctx context.Context, client SecretClient, tfPath, jsonPa
 				return err
 			}
 		default:
-			return errors.Wrapf(err, errFmtCannotGetSecretKeySelector, expandedJSONPath)
+			return errors.Errorf(errFmtCannotGetSecretKeySelector, expandedJSONPath)
 		}
 	}
 	return nil

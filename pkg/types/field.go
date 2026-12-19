@@ -281,6 +281,9 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 		return nil, false, err
 	}
 	f.Sensitive = true
+	// initProvider takes the same secret reference as forProvider, not the
+	// type the Terraform argument has.
+	f.InitType = nil
 
 	if IsObservation(f.Schema) {
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), "status.atProvider."+traverser.FieldPathWithWildcard(f.CRDPaths))
