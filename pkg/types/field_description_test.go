@@ -37,6 +37,18 @@ func TestGetDescription(t *testing.T) {
 		"WriteOnly":           {doc: "(String, Sensitive, Write-only) The password.", want: "The password."},
 		"ReadOnlyBlock":       {doc: "(Block, Read-only) The status.", want: "The status."},
 		"Tuple":               {doc: "(Tuple) The range.", want: "The range."},
+		"ProseCollection":     {doc: "(Set of allowed values) The mode.", want: "(Set of allowed values) The mode."},
+		"ProseBeforeDash":     {doc: "(Set members must be unique) - Values.", want: "(Set members must be unique) - Values."},
+		"LowercaseProse":      {doc: "(string must be unique) - Values.", want: "(string must be unique) - Values."},
+		"NoteBeforeDash":      {doc: "(Note: x) - Values.", want: "(Note: x) - Values."},
+		"DeprecatedProseDash": {doc: "(Deprecated) - Use node-pool instead.", want: "(Deprecated) - Use node-pool instead."},
+		"DeprecatedDash":      {doc: "(String, Deprecated) - The old name.", want: "Deprecated. The old name."},
+		"DeprecatedInText":    {doc: "(String, Deprecated) Deprecated: use name.", want: "Deprecated: use name."},
+		"DefaultValue":        {doc: "(int:0) - The per-node limit.", want: "The per-node limit."},
+		"GoSlice":             {doc: "([]string: <optional>) - The names.", want: "The names."},
+		"GoMap":               {doc: "(map[string]string) - The labels.", want: "The labels."},
+		"LowercaseCollection": {doc: "(list of strings) - The names.", want: "The names."},
+		"LowercaseMaps":       {doc: "(list of maps) - The tasks.", want: "The tasks."},
 		"Untrimmed":           {doc: "  - A cross-zone setting.", want: "A cross-zone setting."},
 	}
 	for name, tc := range cases {
@@ -52,20 +64,27 @@ func TestNewFieldDescriptionNotRepeated(t *testing.T) {
 	description := "Identifies your project, also known as `groupId`."
 	cases := map[string]struct {
 		doc        string
+		schemaDoc  string
 		want       int
 		deprecated bool
 	}{
 		"CopyOfSchemaDescription": {doc: "(String) Identifies your project, also known as groupId.", want: 1},
 		"DeprecatedCopy":          {doc: "(String, Deprecated) Identifies your project, also known as groupId.", want: 1, deprecated: true},
+		"DeprecatedDashCopy":      {doc: "(String, Deprecated) - Identifies your project, also known as groupId.", want: 1, deprecated: true},
+		"DeprecatedInDescription": {doc: "(String, Deprecated) Deprecated. Use name.", schemaDoc: "Deprecated. Use name.", want: 1, deprecated: true},
+		"DeprecatedOnlyInText":    {doc: "(String) Deprecated. Use name.", schemaDoc: "Deprecated. Use name.", want: 1, deprecated: true},
 		"DifferentDoc":            {doc: "- (Required) The project that owns the key.", want: 2},
 		"CopyWithLineBreaks":      {doc: "(String) Identifies your project,\nalso known as groupId.", want: 1},
 		"CopyOfNestedBlock":       {doc: "(Block List) Identifies your project, also known as groupId. (see below for nested schema)", want: 1},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if tc.schemaDoc == "" {
+				tc.schemaDoc = description
+			}
 			cfg := &config.Resource{MetaResource: &registry.Resource{ArgumentDocs: map[string]string{"project_id": tc.doc}}}
 			g := NewBuilder(types.NewPackage("example", "example"), CRDScopeCluster)
-			f, err := NewField(g, cfg, &resource{}, &schema.Schema{Type: schema.TypeString, Description: description}, "project_id", nil, nil, []string{"Key"}, false)
+			f, err := NewField(g, cfg, &resource{}, &schema.Schema{Type: schema.TypeString, Description: tc.schemaDoc}, "project_id", nil, nil, []string{"Key"}, false)
 			if err != nil {
 				t.Fatal(err)
 			}

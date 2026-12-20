@@ -37,12 +37,12 @@ var parentheses = regexp.MustCompile(`\(([^)]+)\)`)
 const deprecatedPrefix = "Deprecated. "
 
 // typeMarker matches the leading type that tfplugindocs writes, e.g. "(Set of String)".
-var typeMarker = regexp.MustCompile(`^\((String|Number|Boolean|Dynamic|Object|Tuple|(List|Set|Map) of [A-Za-z ]+|(Attributes|Block)( (List|Set|Map))?)` +
+var typeMarker = regexp.MustCompile(`^\((String|Number|Boolean|Dynamic|Object|Tuple|((List|Set|Map) of )+(String|Number|Boolean|Dynamic|Object|Tuple)|(Attributes|Block)( (List|Set|Map))?)` +
 	`(, (Sensitive|Deprecated|Optional|Required|Read-only|Write-only|(Min|Max): \d+))*\)`)
 
-// separator matches a dash between a leading parenthesis or colon and the text,
-// e.g. "(string: <required>) - ".
-var separator = regexp.MustCompile(`^(\([^)]*\)|:)\s*-\s+`)
+// separator matches a handwritten leading type, with an optional default value,
+// or a colon that a dash separates from the text, e.g. "(string: <required>) - ".
+var separator = regexp.MustCompile(`^(\((\[\]|map\[string\]|(list|set|map) of )?(strings?|bool|boolean|int|integer|number|float|list|set|maps?|block)(:\s*[^\s)]+)?\)|:)\s*-\s+`)
 
 // Field represents a field that is built from the Terraform schema.
 // It contains the go field related information such as tags, field type, comment.
@@ -149,10 +149,12 @@ func NewField(g *Builder, cfg *config.Resource, r *resource, sch *schema.Schema,
 	var commentText string
 	docString := getDocString(cfg, f, tfPath)
 	switch text, deprecated := strings.CutPrefix(docString, deprecatedPrefix); {
-	case len(docString) > 0 && !sameText(text, f.Schema.Description):
-		commentText = docString + "\n"
-	case deprecated:
+	case sameText(docString, f.Schema.Description):
+		// The schema description already says it all
+	case deprecated && sameText(text, f.Schema.Description):
 		commentText = deprecatedPrefix
+	case len(docString) > 0:
+		commentText = docString + "\n"
 	}
 	commentText += f.Schema.Description
 	commentText = pkg.FilterDescription(commentText, pkg.TerraformKeyword)
@@ -484,12 +486,8 @@ func getDescription(s string) string {
 	s = strings.TrimSuffix(strings.TrimSpace(s), "(see below for nested schema)")
 	// Remove the leading dash and type marker
 	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "-"))
-	if m := typeMarker.FindString(s); m != "" {
-		s = strings.TrimSpace(s[len(m):])
-		if strings.Contains(m, "Deprecated") {
-			s = deprecatedPrefix + s
-		}
-	}
+	marker := typeMarker.FindString(s)
+	s = strings.TrimSpace(s[len(marker):])
 
 	s = separator.ReplaceAllString(s, "")
 	// Remove 'Reqiured' || 'Optional' information
@@ -500,7 +498,11 @@ func getDescription(s string) string {
 		}
 	}
 	// A dash may also separate the removed marker from the text
-	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "- "))
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "- "))
+	if strings.Contains(marker, "Deprecated") && !strings.HasPrefix(strings.ToLower(s), "deprecated") {
+		s = strings.TrimSpace(deprecatedPrefix + s)
+	}
+	return s
 }
 
 // sameText reports whether two descriptions differ only in backticks or white
