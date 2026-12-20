@@ -45,6 +45,7 @@ func TestGetDescription(t *testing.T) {
 		"DeprecatedDash":      {doc: "(String, Deprecated) - The old name.", want: "Deprecated. The old name."},
 		"DeprecatedInText":    {doc: "(String, Deprecated) Deprecated: use name.", want: "Deprecated: use name."},
 		"DefaultValue":        {doc: "(int:0) - The per-node limit.", want: "The per-node limit."},
+		"DefaultWithSpaces":   {doc: "(string: \"hello world\") - The label.", want: "The label."},
 		"GoSlice":             {doc: "([]string: <optional>) - The names.", want: "The names."},
 		"GoMap":               {doc: "(map[string]string) - The labels.", want: "The labels."},
 		"LowercaseCollection": {doc: "(list of strings) - The names.", want: "The names."},

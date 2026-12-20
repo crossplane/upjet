@@ -42,7 +42,7 @@ var typeMarker = regexp.MustCompile(`^\((String|Number|Boolean|Dynamic|Object|Tu
 
 // separator matches a handwritten leading type, with an optional default value,
 // or a colon that a dash separates from the text, e.g. "(string: <required>) - ".
-var separator = regexp.MustCompile(`^(\((\[\]|map\[string\]|(list|set|map) of )?(strings?|bool|boolean|int|integer|number|float|list|set|maps?|block)(:\s*[^\s)]+)?\)|:)\s*-\s+`)
+var separator = regexp.MustCompile(`^(\((\[\]|map\[string\]|(list|set|map) of )?(strings?|bool|boolean|int|integer|number|float|list|set|maps?|block)(:\s*("[^"]*"|[^\s)]+))?\)|:)\s*-\s+`)
 
 // Field represents a field that is built from the Terraform schema.
 // It contains the go field related information such as tags, field type, comment.
