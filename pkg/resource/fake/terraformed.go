@@ -12,7 +12,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/json"
-	"sigs.k8s.io/controller-runtime/pkg/scheme"
 )
 
 // Observable is mock Observable.
@@ -245,12 +244,15 @@ var (
 	GroupVersion = schema.GroupVersion{Group: Group, Version: Version}
 
 	// SchemeBuilder is used to add go types to the GroupVersionKind scheme
-	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
+	SchemeBuilder = runtime.NewSchemeBuilder(addFakeTypes)
 
 	// AddToScheme adds the types in this group-version to the given scheme.
 	AddToScheme = SchemeBuilder.AddToScheme
 )
 
-func init() {
-	SchemeBuilder.Register(&Terraformed{})
+// addFakeTypes registers the fake types with the given scheme.
+func addFakeTypes(s *runtime.Scheme) error {
+	s.AddKnownTypes(GroupVersion, &Terraformed{})
+	metav1.AddToGroupVersion(s, GroupVersion)
+	return nil
 }
