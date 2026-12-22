@@ -669,3 +669,95 @@ func TestManipulateAllFieldsInSchema(t *testing.T) {
 		})
 	}
 }
+
+// TestMoveToStatusSharedSchema checks that MoveToStatus keeps shared
+// schemas unchanged. For example, a provider can return the same
+// *schema.Schema for each "tags" field.
+func TestMoveToStatusSharedSchema(t *testing.T) {
+	tags := &schema.Schema{Type: schema.TypeMap, Optional: true, Elem: &schema.Schema{Type: schema.TypeString}}
+	rule := &schema.Resource{Schema: map[string]*schema.Schema{"tags": tags}}
+	// Both resources share the ancestor block named nested.
+	nested := &schema.Schema{Type: schema.TypeList, Optional: true, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+		"rule": {Type: schema.TypeList, Optional: true, Elem: rule},
+	}}}
+	bucket := &schema.Resource{Schema: map[string]*schema.Schema{
+		"tags":   tags,
+		"rule":   {Type: schema.TypeList, Optional: true, Elem: rule},
+		"nested": nested,
+	}}
+	other := &schema.Resource{Schema: map[string]*schema.Schema{
+		"tags":   tags,
+		"rule":   {Type: schema.TypeList, Optional: true, Elem: rule},
+		"nested": nested,
+	}}
+
+	MoveToStatus(bucket, "rule", "nested.rule")
+
+	for name, s := range map[string]*schema.Schema{
+		"shared tags":            tags,
+		"bucket tags":            bucket.Schema["tags"],
+		"other tags":             other.Schema["tags"],
+		"other rule.tags":        other.Schema["rule"].Elem.(*schema.Resource).Schema["tags"],
+		"shared rule.tags":       rule.Schema["tags"],
+		"other nested.rule":      GetSchema(other, "nested.rule"),
+		"other nested.rule.tags": GetSchema(other, "nested.rule.tags"),
+	} {
+		if !s.Optional || s.Computed {
+			t.Errorf("%s: Optional=%v Computed=%v, want Optional=true Computed=false", name, s.Optional, s.Computed)
+		}
+	}
+	for name, s := range map[string]*schema.Schema{
+		"bucket rule":             bucket.Schema["rule"],
+		"bucket rule.tags":        bucket.Schema["rule"].Elem.(*schema.Resource).Schema["tags"],
+		"bucket nested.rule.tags": GetSchema(bucket, "nested.rule.tags"),
+	} {
+		if s.Optional || !s.Computed {
+			t.Errorf("%s: Optional=%v Computed=%v, want Optional=false Computed=true", name, s.Optional, s.Computed)
+		}
+	}
+}
+
+// TestMoveToStatusNilField checks that MoveToStatus stops at a field
+// without a schema. As with a missing field, later fields stay unchanged.
+func TestMoveToStatusNilField(t *testing.T) {
+	other := &schema.Schema{Type: schema.TypeString, Optional: true}
+	r := &schema.Resource{Schema: map[string]*schema.Schema{"tags": nil, "other": other}}
+
+	MoveToStatus(r, "tags", "other")
+
+	if r.Schema["tags"] != nil || r.Schema["other"] != other || !other.Optional || other.Computed {
+		t.Errorf("MoveToStatus(r, \"tags\", \"other\"): got tags %v, other %+v, want both unchanged", r.Schema["tags"], r.Schema["other"])
+	}
+}
+
+// TestMoveToStatusMissingPath checks that a missing path leaves the
+// resource unchanged. It also checks that shared blocks stay shared.
+func TestMoveToStatusMissingPath(t *testing.T) {
+	rule := &schema.Resource{Schema: map[string]*schema.Schema{"tags": {Type: schema.TypeString, Optional: true}}}
+	block := &schema.Schema{Type: schema.TypeList, Optional: true, Elem: rule}
+	r := &schema.Resource{Schema: map[string]*schema.Schema{"rule": block}}
+
+	MoveToStatus(r, "rule.nope")
+
+	if r.Schema["rule"] != block || block.Elem != rule {
+		t.Error("MoveToStatus(r, \"rule.nope\"): copied the rule block, want it shared as before")
+	}
+}
+
+// TestMoveToStatusSchemaFunc checks that MoveToStatus keeps a nil Schema
+// in a copied block. Traversers read SchemaFunc only when Schema is nil,
+// so an empty map would hide the block's fields.
+func TestMoveToStatusSchemaFunc(t *testing.T) {
+	fn := func() map[string]*schema.Schema {
+		return map[string]*schema.Schema{"name": {Type: schema.TypeString, Optional: true}}
+	}
+	r := &schema.Resource{Schema: map[string]*schema.Schema{
+		"rule": {Type: schema.TypeList, Optional: true, Elem: &schema.Resource{SchemaFunc: fn}},
+	}}
+
+	MoveToStatus(r, "rule")
+
+	if el := r.Schema["rule"].Elem.(*schema.Resource); el.Schema != nil {
+		t.Errorf("MoveToStatus(r, \"rule\"): rule block Schema = %v, want nil", el.Schema)
+	}
+}
