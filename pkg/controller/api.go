@@ -7,6 +7,8 @@ package controller
 import (
 	"context"
 
+	"github.com/crossplane/crossplane-runtime/v2/pkg/meta"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	"github.com/pkg/errors"
@@ -35,7 +37,12 @@ const (
 )
 
 const (
+	// rateLimiterCallback backs off the requests after failed async operations.
 	rateLimiterCallback = "asyncCallback"
+	// rateLimiterCallbackSuccess backs off the requests after successful async
+	// operations. It's separate from rateLimiterCallback so that past failures
+	// don't delay the reconcile after a success.
+	rateLimiterCallbackSuccess = "asyncCallbackSuccess"
 )
 
 type asyncOperation string
@@ -152,12 +159,12 @@ func (ac *APICallbacks) callbackFn(nn types.NamespacedName, op asyncOperation, r
 		}
 		uErr := errors.Wrapf(ac.kube.Status().Update(ctx, tr), errUpdateStatusFmt, tr.GetObjectKind().GroupVersionKind().String(), nn, op)
 		if ac.eventHandler != nil && requestReconcile {
-			rateLimiter := handler.NoRateLimiter
-			switch {
-			case err != nil:
+			// A successful operation doesn't mean that the resource has
+			// converged, so the backoffs are only reset by
+			// forgetCallbackBackoffs when an observation shows it has.
+			rateLimiter := rateLimiterCallbackSuccess
+			if err != nil {
 				rateLimiter = rateLimiterCallback
-			default:
-				ac.eventHandler.Forget(rateLimiterCallback, nn)
 			}
 			// TODO: use the errors.Join from
 			// github.com/crossplane/crossplane-runtime.
@@ -167,6 +174,25 @@ func (ac *APICallbacks) callbackFn(nn types.NamespacedName, op asyncOperation, r
 		}
 		return uErr
 	}
+}
+
+// forgetCallbackBackoffs resets the backoffs of the reconcile requests made by
+// the async callbacks if the observation shows that the resource has converged:
+// it's up-to-date, or it's deleted and no longer exists.
+func forgetCallbackBackoffs(e *handler.EventHandler, mg xpresource.Managed, o managed.ExternalObservation) {
+	converged := o.ResourceExists && o.ResourceUpToDate
+	if meta.WasDeleted(mg) {
+		converged = !o.ResourceExists
+	}
+	if e == nil || !converged {
+		return
+	}
+	name := types.NamespacedName{
+		Namespace: mg.GetNamespace(),
+		Name:      mg.GetName(),
+	}
+	e.Forget(rateLimiterCallback, name)
+	e.Forget(rateLimiterCallbackSuccess, name)
 }
 
 // Create makes sure the error is saved in async operation condition.

@@ -228,9 +228,11 @@ func (e *external) Observe(ctx context.Context, mg xpresource.Managed) (managed.
 			ResourceUpToDate: true,
 		}, nil
 	case !res.Exists:
-		return managed.ExternalObservation{
+		o := managed.ExternalObservation{
 			ResourceExists: false,
-		}, nil
+		}
+		forgetCallbackBackoffs(e.eventHandler, mg, o)
+		return o, nil
 	}
 	// There might be a case where async operation is finished and the status
 	// update marking it as finished didn't go through. At this point, we are
@@ -366,11 +368,13 @@ func (e *external) Observe(ctx context.Context, mg xpresource.Managed) (managed.
 		resource.SetUpToDateCondition(mg, plan.UpToDate)
 		e.logger.Debug("Called plan on the resource.", "upToDate", plan.UpToDate)
 
-		return managed.ExternalObservation{
+		o := managed.ExternalObservation{
 			ResourceExists:    true,
 			ResourceUpToDate:  plan.UpToDate,
 			ConnectionDetails: conn,
-		}, nil
+		}
+		forgetCallbackBackoffs(e.eventHandler, mg, o)
+		return o, nil
 	}
 }
 
@@ -502,9 +506,11 @@ func (e *external) Import(ctx context.Context, tr resource.Terraformed) (managed
 	// it will take care of reporting it to the user as an error case for
 	// observe-only policy.
 	if !res.Exists {
-		return managed.ExternalObservation{
+		o := managed.ExternalObservation{
 			ResourceExists: false,
-		}, nil
+		}
+		forgetCallbackBackoffs(e.eventHandler, tr, o)
+		return o, nil
 	}
 
 	// No operation was in progress, our observation completed successfully, and

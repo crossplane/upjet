@@ -167,15 +167,19 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Contex
 	n.opTracker.LastOperation.Clear(true)
 
 	o, err := n.terraformPluginFrameworkExternalClient.Observe(ctx, mg)
+	if err != nil {
+		return o, err
+	}
 	// clear any previously reported LastAsyncOperation error condition here,
 	// because there are no pending updates on the existing resource and it's
 	// not scheduled to be deleted.
-	if err == nil && o.ResourceExists && o.ResourceUpToDate && !meta.WasDeleted(mg) {
+	if o.ResourceExists && o.ResourceUpToDate && !meta.WasDeleted(mg) {
 		mg.(resource.Terraformed).SetConditions(resource.LastAsyncOperationCondition(nil))
 		mg.(resource.Terraformed).SetConditions(xpv2.ReconcileSuccess())
 		n.opTracker.LastOperation.Clear(false)
 	}
-	return o, err
+	forgetCallbackBackoffs(n.eventHandler, mg, o)
+	return o, nil
 }
 
 // panicHandler wraps an error, so that deferred functions that will
