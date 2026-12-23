@@ -412,19 +412,21 @@ func NewProvider(schema []byte, prefix string, modulePath string, metadata []byt
 
 	p.skippedResourceNames = make([]string, 0, len(resourceMap))
 	terraformPluginFrameworkResourceFunctionsMap := terraformPluginFrameworkResourceFunctionsMap(p.TerraformPluginFrameworkProvider)
+	sdkList, fwList := compileAll(p.TerraformPluginSDKIncludeList), compileAll(p.TerraformPluginFrameworkIncludeList)
+	cliList, skipList := compileAll(p.IncludeList), compileAll(p.SkipList)
 	for name, terraformResource := range resourceMap {
 		if len(terraformResource.Schema) == 0 {
 			// There are resources with no schema, that we will address later.
 			fmt.Printf("Skipping resource %s because it has no schema\n", name)
 		}
 		// if in both of the include lists, the new behavior prevails
-		isTerraformPluginSDK := matches(name, p.TerraformPluginSDKIncludeList)
-		isPluginFrameworkResource := matches(name, p.TerraformPluginFrameworkIncludeList)
-		isCLIResource := matches(name, p.IncludeList)
+		isTerraformPluginSDK := matches(name, sdkList)
+		isPluginFrameworkResource := matches(name, fwList)
+		isCLIResource := matches(name, cliList)
 		if (isTerraformPluginSDK && isPluginFrameworkResource) || (isTerraformPluginSDK && isCLIResource) || (isPluginFrameworkResource && isCLIResource) {
 			panic(errors.Errorf(`resource %q is specified in more than one include list. It should appear in at most one of the lists "IncludeList", "TerraformPluginSDKIncludeList" or "TerraformPluginFrameworkIncludeList"`, name))
 		}
-		if len(terraformResource.Schema) == 0 || matches(name, p.SkipList) || (!matches(name, p.IncludeList) && !isTerraformPluginSDK && !isPluginFrameworkResource) {
+		if len(terraformResource.Schema) == 0 || matches(name, skipList) || (!isCLIResource && !isTerraformPluginSDK && !isPluginFrameworkResource) {
 			p.skippedResourceNames = append(p.skippedResourceNames, name)
 			continue
 		}
@@ -528,13 +530,18 @@ func (p *Provider) GetSkippedResourceNames() []string {
 	return p.skippedResourceNames
 }
 
-func matches(name string, regexList []string) bool {
-	for _, r := range regexList {
-		ok, err := regexp.MatchString(r, name)
-		if err != nil {
-			panic(errors.Wrap(err, "cannot match regular expression"))
-		}
-		if ok {
+// compileAll compiles an include or skip list once, for reuse across resources.
+func compileAll(exprs []string) []*regexp.Regexp {
+	l := make([]*regexp.Regexp, len(exprs))
+	for i, e := range exprs {
+		l[i] = regexp.MustCompile(e)
+	}
+	return l
+}
+
+func matches(name string, regexList []*regexp.Regexp) bool {
+	for _, re := range regexList {
+		if re.MatchString(name) {
 			return true
 		}
 	}
