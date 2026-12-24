@@ -200,7 +200,11 @@ func (sr *SharedProvider) Start() (string, error) { //nolint:gocyclo
 		select {
 		case err := <-waitErrCh:
 			log.Info("Native Terraform provider process error", "error", err)
-			errCh <- err
+			// Send only errors so Start can time out if the provider exits
+			// with status 0 before it prints the reattach line.
+			if err != nil {
+				errCh <- err
+			}
 		case <-sr.stopCh:
 			cmd.Stop()
 			log.Debug("Stopped the provider runner.")
