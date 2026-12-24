@@ -45,9 +45,9 @@ func (q *delayRecorder) AddAfter(_ reconcile.Request, d time.Duration) {
 
 // newRecordedEventHandler returns an event handler that queues its requests to
 // the returned recorder.
-func newRecordedEventHandler() (*handler.EventHandler, *delayRecorder) {
+func newRecordedEventHandler(opts ...handler.Option) (*handler.EventHandler, *delayRecorder) {
 	q := &delayRecorder{}
-	eh := handler.NewEventHandler(handler.WithLogger(logTest))
+	eh := handler.NewEventHandler(append([]handler.Option{handler.WithLogger(logTest)}, opts...)...)
 	eh.Create(context.Background(), event.CreateEvent{Object: &fake.Terraformed{}}, q)
 	return eh, q
 }
@@ -59,7 +59,10 @@ func TestAPICallbacksBackoff(t *testing.T) {
 		reason string
 		// errs are the results of consecutive async operations.
 		errs []error
-		want []time.Duration
+		// shared configures a default rate limiter that's also used by the
+		// workqueue, which resets it after each successful reconcile.
+		shared bool
+		want   []time.Duration
 	}{
 		"ConsecutiveSuccesses": {
 			reason: "Successful operations on a resource that isn't observed to be up-to-date must back off.",
@@ -71,15 +74,33 @@ func TestAPICallbacksBackoff(t *testing.T) {
 			errs:   []error{errBoom, errBoom, errBoom, nil},
 			want:   []time.Duration{5 * ms, 10 * ms, 20 * ms, 5 * ms},
 		},
+		"ConsecutiveSuccessesSharedRateLimiter": {
+			reason: "The workqueue must not reset the backoff of successful operations.",
+			errs:   []error{nil, nil, nil, nil},
+			shared: true,
+			want:   []time.Duration{5 * ms, 10 * ms, 20 * ms, 40 * ms},
+		},
+		"FailureThenSuccessSharedRateLimiter": {
+			reason: "Failed operations must use the configured rate limiter, and successful ones their own.",
+			errs:   []error{errBoom, nil},
+			shared: true,
+			want:   []time.Duration{time.Second, 5 * ms},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			eh, q := newRecordedEventHandler()
+			rl := workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](time.Second, time.Minute)
+			var opts []handler.Option
+			if tc.shared {
+				opts = append(opts, handler.WithDefaultRateLimiter(rl))
+			}
+			eh, q := newRecordedEventHandler(opts...)
 			ac := NewAPICallbacks(okManager(), xpresource.ManagedKind(xpfake.GVK(&fake.Terraformed{})), WithEventHandler(eh))
 			for _, err := range tc.errs {
 				if cErr := ac.Update(nn, true)(err, t.Context()); cErr != nil {
 					t.Fatalf("\n%s\nUpdate(...): unexpected error: %v", tc.reason, cErr)
 				}
+				rl.Forget(reconcile.Request{NamespacedName: nn})
 			}
 			if diff := cmp.Diff(tc.want, q.delays); diff != "" {
 				t.Errorf("\n%s\nRequeue delays: -want, +got:\n%s", tc.reason, diff)
@@ -226,6 +247,51 @@ func TestObserveResetsCallbackBackoffs(t *testing.T) {
 			}
 			ms := time.Millisecond
 			if diff := cmp.Diff([]time.Duration{5 * ms, 10 * ms, 20 * ms, 5 * ms}, q.delays); diff != "" {
+				t.Errorf("Requeue delays: -want, +got:\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestImportResetsCallbackBackoffs checks that observing a resource with an
+// observe-only policy resets the backoffs, unless an operation is in progress.
+func TestImportResetsCallbackBackoffs(t *testing.T) {
+	cases := map[string]struct {
+		res  terraform.ImportResult
+		want time.Duration
+	}{
+		"Imported": {
+			res:  terraform.ImportResult{Exists: true, State: exampleState},
+			want: 5 * time.Millisecond,
+		},
+		"AsyncInProgress": {
+			res:  terraform.ImportResult{ASyncInProgress: true},
+			want: 10 * time.Millisecond,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			eh, q := newRecordedEventHandler()
+			e := &external{
+				workspace: WorkspaceFns{
+					ImportFn: func(context.Context, resource.Terraformed) (terraform.ImportResult, error) {
+						return tc.res, nil
+					},
+				},
+				config:       config.DefaultResource("upjet_resource", nil, nil, nil),
+				eventHandler: eh,
+				logger:       logTest,
+			}
+			mg := &fake.Terraformed{}
+			mg.SetName("name")
+			nn := types.NamespacedName{Name: "name"}
+
+			eh.RequestReconcile(rateLimiterCallbackSuccess, nn, nil)
+			if _, err := e.Import(t.Context(), mg); err != nil {
+				t.Fatalf("Import(...): unexpected error: %v", err)
+			}
+			eh.RequestReconcile(rateLimiterCallbackSuccess, nn, nil)
+			if diff := cmp.Diff([]time.Duration{5 * time.Millisecond, tc.want}, q.delays); diff != "" {
 				t.Errorf("Requeue delays: -want, +got:\n%s", diff)
 			}
 		})

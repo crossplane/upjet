@@ -536,9 +536,11 @@ func (e *external) Import(ctx context.Context, tr resource.Terraformed) (managed
 	}
 
 	tr.SetConditions(xpv2.Available())
-	return managed.ExternalObservation{
+	o := managed.ExternalObservation{
 		ResourceExists:    true,
 		ResourceUpToDate:  true,
 		ConnectionDetails: conn,
-	}, nil
+	}
+	forgetCallbackBackoffs(e.eventHandler, tr, o)
+	return o, nil
 }

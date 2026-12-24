@@ -15,8 +15,10 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/crossplane/upjet/v2/pkg/controller/handler"
 	"github.com/crossplane/upjet/v2/pkg/resource"
@@ -115,6 +117,13 @@ func NewAPICallbacks(m ctrl.Manager, of xpresource.ManagedKind, opts ...APICallb
 	}
 	for _, o := range opts {
 		o(cb)
+	}
+	if cb.eventHandler != nil {
+		// The event handler's default rate limiter can be shared with the
+		// controller's workqueue, which resets it after each successful
+		// reconcile. Reconciles of a resource that never converges are
+		// successful, so with that rate limiter the backoff wouldn't grow.
+		cb.eventHandler.SetRateLimiter(rateLimiterCallbackSuccess, workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
 	}
 	return cb
 }
