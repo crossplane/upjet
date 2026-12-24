@@ -367,6 +367,7 @@ func TestRemoveSingletonListConversion(t *testing.T) {
 				removed: true,
 				r: func() *Resource {
 					r := DefaultResource("test_resource", nil, nil, nil)
+					r.SchemaElementOptions["parent.singleton_list"] = &SchemaElementOption{}
 					return r
 				},
 			},
@@ -385,6 +386,47 @@ func TestRemoveSingletonListConversion(t *testing.T) {
 				removed: true,
 				r: func() *Resource {
 					r := DefaultResource("test_resource", nil, nil, nil)
+					r.SchemaElementOptions["parent.singleton_list"] = &SchemaElementOption{}
+					return r
+				},
+			},
+		},
+		"RemoveWildcardListConversionWithoutIndices": {
+			reason: "A wildcard list conversion can be removed with a path without index segments.",
+			args: args{
+				tfPath: "parent.child.singleton_list",
+				r: func() *Resource {
+					r := DefaultResource("test_resource", nil, nil, nil)
+					r.AddSingletonListConversion("parent[*].child[*].singleton_list", "parent[*].child[*].singletonList")
+					r.AddSingletonListConversion("parent[*].child", "parent[*].child")
+					return r
+				},
+			},
+			want: want{
+				removed: true,
+				r: func() *Resource {
+					r := DefaultResource("test_resource", nil, nil, nil)
+					r.AddSingletonListConversion("parent[*].child", "parent[*].child")
+					r.SchemaElementOptions["parent.child.singleton_list"] = &SchemaElementOption{}
+					return r
+				},
+			},
+		},
+		"RemoveIndexedListConversionWithoutIndices": {
+			reason: "An indexed list conversion can be removed with a path without index segments.",
+			args: args{
+				tfPath: "parent.child",
+				r: func() *Resource {
+					r := DefaultResource("test_resource", nil, nil, nil)
+					r.AddSingletonListConversion("parent[0].child", "parent[0].child")
+					return r
+				},
+			},
+			want: want{
+				removed: true,
+				r: func() *Resource {
+					r := DefaultResource("test_resource", nil, nil, nil)
+					r.SchemaElementOptions["parent.child"] = &SchemaElementOption{}
 					return r
 				},
 			},
@@ -417,10 +459,109 @@ func TestRemoveSingletonListConversion(t *testing.T) {
 				t.Errorf("%s\nRemoveSingletonListConversion(tfPath): -wantRemoved, +gotRemoved: \n%s", tc.reason, diff)
 			}
 
-			if diff := cmp.Diff(tc.want.r().listConversionPaths, r.listConversionPaths); diff != "" {
+			wantR := tc.want.r()
+			if diff := cmp.Diff(wantR.listConversionPaths, r.listConversionPaths); diff != "" {
 				t.Errorf("%s\nRemoveSingletonListConversion(tfPath): -wantConversionPaths, +gotConversionPaths: \n%s", tc.reason, diff)
 			}
+			if diff := cmp.Diff(wantR.SchemaElementOptions, r.SchemaElementOptions); diff != "" {
+				t.Errorf("%s\nRemoveSingletonListConversion(tfPath): -wantSchemaElementOptions, +gotSchemaElementOptions: \n%s", tc.reason, diff)
+			}
 		})
+	}
+}
+
+// TestRemoveSingletonListConversionAlias checks that removing one of two
+// spellings of a path removes the given key, not a random one.
+func TestRemoveSingletonListConversionAlias(t *testing.T) {
+	r := DefaultResource("test_resource", nil, nil, nil)
+	r.AddSingletonListConversion("parent[*].child", "parent[*].child")
+	r.AddSingletonListConversion("parent[0].child", "parent[0].child")
+	if !r.RemoveSingletonListConversion("parent[0].child") {
+		t.Fatal("RemoveSingletonListConversion(parent[0].child): want true")
+	}
+	want := map[string]string{"parent[*].child": "parent[*].child"}
+	if diff := cmp.Diff(want, r.listConversionPaths); diff != "" {
+		t.Errorf("RemoveSingletonListConversion(parent[0].child): -wantConversionPaths, +gotConversionPaths: \n%s", diff)
+	}
+}
+
+// singletonListPaths returns n distinct nested wildcard paths, e.g.
+// "rule[*].statement[*].s7[*].field".
+func singletonListPaths(n int) []string {
+	l := make([]string, n)
+	for i := range l {
+		l[i] = fmt.Sprintf("rule[*].statement[*].s%d[*].field", i)
+	}
+	return l
+}
+
+// newSingletonListResource returns a resource with a list conversion
+// for each path.
+func newSingletonListResource(paths []string) *Resource {
+	r := DefaultResource("test_resource", nil, nil, nil)
+	for _, p := range paths {
+		r.AddSingletonListConversion(p, p)
+	}
+	return r
+}
+
+// removeAll removes each path as returned by TFListConversionPaths, like
+// provider configs that drop a whole subtree. It returns the number of
+// removals that failed.
+func removeAll(r *Resource) int {
+	failed := 0
+	for _, p := range r.TFListConversionPaths() {
+		if !r.RemoveSingletonListConversion(p) {
+			failed++
+		}
+	}
+	return failed
+}
+
+// removeAllAllocs returns the allocations of removeAll on a resource with
+// the given paths. Resources are built before measuring.
+func removeAllAllocs(t *testing.T, paths []string) float64 {
+	t.Helper()
+	const runs = 3
+	// AllocsPerRun calls f once more as a warm-up.
+	rs := make([]*Resource, runs+1)
+	for i := range rs {
+		rs[i] = newSingletonListResource(paths)
+	}
+	i, failed := 0, 0
+	a := testing.AllocsPerRun(runs, func() {
+		failed += removeAll(rs[i])
+		i++
+	})
+	if failed > 0 {
+		t.Errorf("RemoveSingletonListConversion: %d of %d removals failed", failed, len(rs)*len(paths))
+	}
+	for _, r := range rs {
+		if l := r.TFListConversionPaths(); len(l) > 0 {
+			t.Errorf("RemoveSingletonListConversion: %d paths left after removing all", len(l))
+		}
+	}
+	return a
+}
+
+// TestRemoveSingletonListConversionCost checks that removing every
+// registered path costs linear allocations. Removing 2n paths should
+// allocate about twice as much as removing n paths, not four times.
+func TestRemoveSingletonListConversionCost(t *testing.T) {
+	a := removeAllAllocs(t, singletonListPaths(500))
+	b := removeAllAllocs(t, singletonListPaths(1000))
+	if b > 3*a {
+		t.Errorf("RemoveSingletonListConversion: %.0f allocs for 1000 paths, %.0f for 500; want linear growth", b, a)
+	}
+}
+
+func BenchmarkRemoveSingletonListConversion(b *testing.B) {
+	paths := singletonListPaths(1000)
+	b.ReportAllocs()
+	for b.Loop() {
+		if n := removeAll(newSingletonListResource(paths)); n > 0 {
+			b.Fatalf("RemoveSingletonListConversion: %d removals failed", n)
+		}
 	}
 }
 
