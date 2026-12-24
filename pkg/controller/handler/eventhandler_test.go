@@ -125,6 +125,29 @@ func TestEventHandlerRequestReconcileDefaultRateLimiter(t *testing.T) {
 	}
 }
 
+func TestEventHandlerSetRateLimiter(t *testing.T) {
+	custom := &noopRateLimiter{}
+	own := workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](time.Millisecond, time.Second)
+	eh := newPrimedEventHandler(t, WithDefaultRateLimiter(custom))
+	eh.SetRateLimiter("own", own)
+
+	nn := types.NamespacedName{Name: "a"}
+	for _, n := range []string{"own", "other"} {
+		if ok := eh.RequestReconcile(n, nn, nil); !ok {
+			t.Fatalf("RequestReconcile(%s) returned false, want true", n)
+		}
+	}
+	if got := own.NumRequeues(reconcile.Request{NamespacedName: nn}); got != 1 {
+		t.Errorf("the rate limiter set for 'own' has %d requeues; want 1", got)
+	}
+
+	eh.mu.RLock()
+	defer eh.mu.RUnlock()
+	if rl := eh.rateLimiterMap["other"]; rl != custom {
+		t.Errorf("rateLimiterMap['other'] is not the configured default limiter (got %T)", rl)
+	}
+}
+
 func TestEventHandlerRequestReconcileConcurrent(t *testing.T) {
 	// Exercises caching behavior under concurrent callers. Combined with
 	// `go test -race` this also asserts the absence of data races on

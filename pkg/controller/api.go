@@ -7,14 +7,18 @@ package controller
 import (
 	"context"
 
+	"github.com/crossplane/crossplane-runtime/v2/pkg/meta"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	"github.com/pkg/errors"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/crossplane/upjet/v2/pkg/controller/handler"
 	"github.com/crossplane/upjet/v2/pkg/resource"
@@ -35,7 +39,12 @@ const (
 )
 
 const (
+	// rateLimiterCallback backs off the requests after failed async operations.
 	rateLimiterCallback = "asyncCallback"
+	// rateLimiterCallbackSuccess backs off the requests after successful async
+	// operations. It's separate from rateLimiterCallback so that past failures
+	// don't delay the reconcile after a success.
+	rateLimiterCallbackSuccess = "asyncCallbackSuccess"
 )
 
 type asyncOperation string
@@ -109,6 +118,13 @@ func NewAPICallbacks(m ctrl.Manager, of xpresource.ManagedKind, opts ...APICallb
 	for _, o := range opts {
 		o(cb)
 	}
+	if cb.eventHandler != nil {
+		// The event handler's default rate limiter can be shared with the
+		// controller's workqueue, which resets it after each successful
+		// reconcile. Reconciles of a resource that never converges are
+		// successful, so with that rate limiter the backoff wouldn't grow.
+		cb.eventHandler.SetRateLimiter(rateLimiterCallbackSuccess, workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	}
 	return cb
 }
 
@@ -152,12 +168,12 @@ func (ac *APICallbacks) callbackFn(nn types.NamespacedName, op asyncOperation, r
 		}
 		uErr := errors.Wrapf(ac.kube.Status().Update(ctx, tr), errUpdateStatusFmt, tr.GetObjectKind().GroupVersionKind().String(), nn, op)
 		if ac.eventHandler != nil && requestReconcile {
-			rateLimiter := handler.NoRateLimiter
-			switch {
-			case err != nil:
+			// A successful operation doesn't mean that the resource has
+			// converged, so the backoffs are only reset by
+			// forgetCallbackBackoffs when an observation shows it has.
+			rateLimiter := rateLimiterCallbackSuccess
+			if err != nil {
 				rateLimiter = rateLimiterCallback
-			default:
-				ac.eventHandler.Forget(rateLimiterCallback, nn)
 			}
 			// TODO: use the errors.Join from
 			// github.com/crossplane/crossplane-runtime.
@@ -167,6 +183,25 @@ func (ac *APICallbacks) callbackFn(nn types.NamespacedName, op asyncOperation, r
 		}
 		return uErr
 	}
+}
+
+// forgetCallbackBackoffs resets the backoffs of the reconcile requests made by
+// the async callbacks if the observation shows that the resource has converged:
+// it's up-to-date, or it's deleted and no longer exists.
+func forgetCallbackBackoffs(e *handler.EventHandler, mg xpresource.Managed, o managed.ExternalObservation) {
+	converged := o.ResourceExists && o.ResourceUpToDate
+	if meta.WasDeleted(mg) {
+		converged = !o.ResourceExists
+	}
+	if e == nil || !converged {
+		return
+	}
+	name := types.NamespacedName{
+		Namespace: mg.GetNamespace(),
+		Name:      mg.GetName(),
+	}
+	e.Forget(rateLimiterCallback, name)
+	e.Forget(rateLimiterCallbackSuccess, name)
 }
 
 // Create makes sure the error is saved in async operation condition.

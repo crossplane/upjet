@@ -42,7 +42,8 @@ func WithLogger(logger logging.Logger) Option {
 
 // WithDefaultRateLimiter configures the default rate limiter to be used with
 // the EventHandler. If no default rate limiter is used, the EventHandler uses
-// a workqueue.DefaultTypedControllerRateLimiter.
+// a workqueue.DefaultTypedControllerRateLimiter. The default rate limiter isn't
+// used for the names that have their own one set with SetRateLimiter.
 func WithDefaultRateLimiter(rl workqueue.TypedRateLimiter[reconcile.Request]) Option {
 	return func(eventHandler *EventHandler) {
 		eventHandler.defaultRateLimiter = rl
@@ -60,6 +61,14 @@ func NewEventHandler(opts ...Option) *EventHandler {
 		o(eh)
 	}
 	return eh
+}
+
+// SetRateLimiter sets the rate limiter to be used for the specified rate
+// limiter name instead of the default one.
+func (e *EventHandler) SetRateLimiter(rateLimiterName string, rl workqueue.TypedRateLimiter[reconcile.Request]) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.rateLimiterMap[rateLimiterName] = rl
 }
 
 // RequestReconcile requeues a reconciliation request for the specified name.
