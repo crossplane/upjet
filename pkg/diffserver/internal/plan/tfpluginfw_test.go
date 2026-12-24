@@ -144,6 +144,11 @@ func TestFrameworkFieldPath(t *testing.T) {
 			path:   tftypes.NewAttributePath().WithAttributeName("tags").WithElementKeyString("kubernetes.io/cluster/x"),
 			want:   "spec.forProvider.tags[kubernetes.io/cluster/x]",
 		},
+		"MapKeyStartingWithBracket": {
+			reason: "A map key that itself starts with a bracket keeps the plain form, which fails to parse rather than reading back as another key.",
+			path:   tftypes.NewAttributePath().WithAttributeName("tags").WithElementKeyString("[foo]"),
+			want:   "spec.forProvider.tags.[foo]",
+		},
 		"ListIndex": {
 			reason: "A list element keeps its position.",
 			path:   tftypes.NewAttributePath().WithAttributeName("subnet_ids").WithElementKeyInt(2),

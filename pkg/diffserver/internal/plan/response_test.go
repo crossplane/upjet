@@ -65,6 +65,39 @@ func TestUnresolvedChange(t *testing.T) {
 				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
 			},
 		},
+		"DottedMapKeyKeptTogether": {
+			reason: "The path of a sensitive parameter is spelled in fieldpath syntax, so a map key that contains a period arrives in brackets and must stay one segment. The fields beneath a map of objects are still camel cased.",
+			tfPath: "channels[ops.example.com].webhook.signing_secret",
+			exists: true,
+			want: &diffv1alpha1.FieldChange{
+				Field:   "spec.forProvider.channels[ops.example.com].webhook.signingSecret",
+				Actual:  absentValue(diffv1alpha1.Absence_ABSENCE_SENSITIVE),
+				Planned: absentValue(diffv1alpha1.Absence_ABSENCE_UNRESOLVED),
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+			},
+		},
+		"MapKeyNotCamelCased": {
+			reason: "A user supplied map key is carried through untouched, never camel cased, just as it is for a resolved change.",
+			tfPath: "tags.my_team",
+			exists: true,
+			want: &diffv1alpha1.FieldChange{
+				Field:   "spec.forProvider.tags.my_team",
+				Actual:  absentValue(diffv1alpha1.Absence_ABSENCE_SENSITIVE),
+				Planned: absentValue(diffv1alpha1.Absence_ABSENCE_UNRESOLVED),
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+			},
+		},
+		"DottedMapKeyInListOfMaps": {
+			reason: "A list whose elements are maps has its map key after the index, and a dotted key there is written in brackets too.",
+			tfPath: "exclusion[0].resource_tags[1][kubernetes.io/cluster/x]",
+			exists: true,
+			want: &diffv1alpha1.FieldChange{
+				Field:   "spec.forProvider.exclusion[0].resourceTags[1][kubernetes.io/cluster/x]",
+				Actual:  absentValue(diffv1alpha1.Absence_ABSENCE_SENSITIVE),
+				Planned: absentValue(diffv1alpha1.Absence_ABSENCE_UNRESOLVED),
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+			},
+		},
 		"GenuineListKeepsTheIndex": {
 			reason: "An index into a list the CRD does not model as an embedded object still belongs to the element.",
 			tfPath: "subnet_ids[2]",

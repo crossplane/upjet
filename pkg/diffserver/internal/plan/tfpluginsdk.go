@@ -329,15 +329,28 @@ func walkKey(key string, cfg *config.Resource) []step { //nolint:gocyclo // the 
 			}
 			steps = append(steps, step{kind: stepIndex, tf: segments[i], crd: crd})
 
-			elem, ok := sch.Elem.(*schema.Resource)
-			if !ok {
+			switch elem := sch.Elem.(type) {
+			case *schema.Resource:
+				schemas = elem.Schema
+			case *schema.Schema:
+				if elem.Type == schema.TypeMap && i+1 < len(segments) {
+					// A list or set of maps: everything left is the map key,
+					// which may itself contain dots.
+					k := strings.Join(segments[i+1:], ".")
+					return append(steps, step{kind: stepMapKey, tf: k, crd: k})
+				}
+				// A collection of primitives ends the walk at its element.
+				for _, r := range segments[i+1:] {
+					steps = append(steps, step{kind: stepUnresolved, tf: r, crd: r})
+				}
+				return steps
+			default:
 				// A collection of primitives ends the walk at its element.
 				for _, r := range segments[i+1:] {
 					steps = append(steps, step{kind: stepUnresolved, tf: r, crd: r})
 				}
 				return steps
 			}
-			schemas = elem.Schema
 
 		default:
 			for _, r := range segments[i+1:] {

@@ -6,12 +6,14 @@ package plan
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/fieldpath"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -385,11 +387,15 @@ func unresolvedChange(tfPath string, cfg *config.Resource, exists bool) *diffv1a
 // the way crossplane-runtime's fieldpath spells it, so the path round-trips
 // through fieldpath.Parse; any other key keeps the plain ".key" form.
 func mapKeySegment(k string) string {
-	s := fieldpath.Segments{{Type: fieldpath.SegmentField, Field: k}}.String()
-	if strings.HasPrefix(s, "[") {
-		return s
+	// The decision is made on the key itself rather than on how fieldpath
+	// renders it: a key that itself starts with "[" renders starting with "["
+	// too, and bracketing it would make "tags.[foo]" read back as the key
+	// "foo". Such a key keeps the plain ".key" form, which fails to parse
+	// rather than pointing at another field.
+	if strings.Contains(k, ".") || k == "*" {
+		return "[" + k + "]"
 	}
-	return "." + s
+	return "." + k
 }
 
 // crdFieldPath renders a Terraform attribute path the way the CRD spells it,
@@ -401,6 +407,146 @@ func mapKeySegment(k string) string {
 // the same attribute would be spelled two different ways depending on
 // whether its Secret happened to resolve.
 func crdFieldPath(tfPath string, cfg *config.Resource) string {
+	segs, err := fieldpath.Parse(tfPath)
+	if err != nil {
+		// A path fieldpath cannot read, such as a map key that starts with
+		// "[", is rendered the way it was before, segment by segment.
+		return legacyCRDFieldPath(tfPath, cfg)
+	}
+
+	w := &crdPathWalker{cfg: cfg}
+	if cfg.TerraformResource != nil {
+		w.schemas = cfg.TerraformResource.Schema
+	}
+	for i := 0; i < len(segs); i++ {
+		next, ok := w.field(segs, i)
+		if !ok {
+			break
+		}
+		i = next
+	}
+	return strings.TrimPrefix(w.b.String(), ".")
+}
+
+// crdPathWalker renders the segments of a sensitive parameter path the way
+// the CRD spells them, following the Terraform schema to tell schema fields,
+// which are camel cased, from user supplied map keys, which are not.
+type crdPathWalker struct {
+	cfg *config.Resource
+	// schemas are the schema fields that can appear at the current level.
+	// It is nil once the walk has left what the schema describes.
+	schemas map[string]*schema.Schema
+	// tfPathSoFar accumulates the field names seen so far, which is the key
+	// SchemaElementOptions uses to record singleton list conversions.
+	tfPathSoFar []string
+	b           strings.Builder
+}
+
+// field renders the schema field at segs[i] and whatever collection steps
+// follow it. It returns the index of the last segment it consumed, and false
+// when the rest of the path has been carried through unresolved.
+func (w *crdPathWalker) field(segs fieldpath.Segments, i int) (int, bool) { //nolint:gocyclo // the collection cases read more clearly together
+	seg := segs[i]
+	sch := w.schemas[seg.Field]
+	if seg.Type != fieldpath.SegmentField || sch == nil {
+		w.unresolved(segs[i:])
+		return i, false
+	}
+
+	w.tfPathSoFar = append(w.tfPathSoFar, seg.Field)
+	w.b.WriteString("." + name.NewFromSnake(seg.Field).LowerCamelComputed)
+	if i+1 == len(segs) {
+		return i, false
+	}
+
+	switch sch.Type { //nolint:exhaustive // only the collection types change how the next segment is read
+	case schema.TypeMap:
+		// The next segment is the map key.
+		return w.mapKey(segs, i+1, sch.Elem)
+
+	case schema.TypeList, schema.TypeSet:
+		if segs[i+1].Type != fieldpath.SegmentIndex {
+			// A nested block the path addresses without an index, as in
+			// "....webhook.signing_secret".
+			if elem, ok := sch.Elem.(*schema.Resource); ok {
+				w.schemas = elem.Schema
+				return i, true
+			}
+			w.unresolved(segs[i+1:])
+			return i, false
+		}
+		i++
+		if !w.cfg.SchemaElementOptions.EmbeddedObject(strings.Join(w.tfPathSoFar, ".")) {
+			// A singleton list the CRD models as an embedded object has no
+			// index to address, otherwise the element keeps its position.
+			w.b.WriteString("[" + segmentName(segs[i]) + "]")
+		}
+		if i+1 == len(segs) {
+			return i, false
+		}
+		switch elem := sch.Elem.(type) {
+		case *schema.Resource:
+			w.schemas = elem.Schema
+			return i, true
+		case *schema.Schema:
+			if elem.Type == schema.TypeMap {
+				// A list or set of maps: the segment after the index is the
+				// map key.
+				return w.mapKey(segs, i+1, elem.Elem)
+			}
+		}
+		w.unresolved(segs[i+1:])
+		return i, false
+
+	default:
+		w.unresolved(segs[i+1:])
+		return i, false
+	}
+}
+
+// mapKey renders the map key at segs[k] and continues into the map's value,
+// whose schema is elem, when the path goes on beneath the key.
+func (w *crdPathWalker) mapKey(segs fieldpath.Segments, k int, elem any) (int, bool) {
+	w.b.WriteString(mapKeySegment(segmentName(segs[k])))
+	if k+1 == len(segs) {
+		return k, false
+	}
+	// A map of primitives has nothing beneath its keys. A map of objects,
+	// though, such as a plugin Framework MapNestedAttribute, does, and the
+	// nested fields are camel cased like any other schema field.
+	if res, ok := elem.(*schema.Resource); ok {
+		w.schemas = res.Schema
+		return k, true
+	}
+	w.unresolved(segs[k+1:])
+	return k, false
+}
+
+// unresolved carries segments the schema cannot account for through, camel
+// cased as before, rather than guessing at them.
+func (w *crdPathWalker) unresolved(rest fieldpath.Segments) {
+	for _, r := range rest {
+		if r.Type == fieldpath.SegmentIndex {
+			w.b.WriteString("[" + segmentName(r) + "]")
+			continue
+		}
+		w.b.WriteString("." + name.NewFromSnake(r.Field).LowerCamelComputed)
+	}
+}
+
+// segmentName returns a parsed segment as it was written in the path, whether
+// it is a field name, a map key or an index.
+func segmentName(s fieldpath.Segment) string {
+	if s.Type == fieldpath.SegmentIndex {
+		return strconv.FormatUint(uint64(s.Index), 10)
+	}
+	return s.Field
+}
+
+// legacyCRDFieldPath is the previous rendering of crdFieldPath, kept for paths
+// that fieldpath.Parse rejects. It splits the path at every period, so a map
+// key that contains one is not kept together.
+func legacyCRDFieldPath(tfPath string, cfg *config.Resource) string {
 	segments := strings.Split(tfPath, ".")
 	seenFields := make([]string, 0, len(segments))
 	for i, s := range segments {
