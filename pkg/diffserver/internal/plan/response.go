@@ -20,6 +20,7 @@ import (
 
 	"github.com/crossplane/upjet/v2/pkg/config"
 	"github.com/crossplane/upjet/v2/pkg/resource"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	"github.com/crossplane/upjet/v2/pkg/types/name"
 	diffv1alpha1 "github.com/crossplane/upjet/v2/proto/diff/v1alpha1"
 )
@@ -388,11 +389,10 @@ func unresolvedChange(tfPath string, cfg *config.Resource, exists bool) *diffv1a
 // through fieldpath.Parse; any other key keeps the plain ".key" form.
 func mapKeySegment(k string) string {
 	// The decision is made on the key itself rather than on how fieldpath
-	// renders it: a key that itself starts with "[" renders starting with "["
-	// too, and bracketing it would make "tags.[foo]" read back as the key
-	// "foo". Such a key keeps the plain ".key" form, which fails to parse
-	// rather than pointing at another field.
-	if strings.Contains(k, ".") || k == "*" {
+	// renders it: a key that itself contains a bracket has no bracketed form
+	// that reads back as the same key, e.g. "[foo]" would read back as "foo".
+	// Such a key keeps the plain ".key" form.
+	if (strings.Contains(k, ".") && !strings.ContainsAny(k, "[]")) || k == "*" {
 		return "[" + k + "]"
 	}
 	return "." + k
@@ -494,6 +494,16 @@ func (w *crdPathWalker) field(segs fieldpath.Segments, i int) (int, bool) { //no
 				// map key.
 				return w.mapKey(segs, i+1, elem.Elem)
 			}
+		}
+		w.unresolved(segs[i+1:])
+		return i, false
+
+	case conversiontfjson.SchemaTypeObject:
+		// A plugin Framework single nested attribute or block. It is an object
+		// rather than a collection, so its fields follow without an index.
+		if elem, ok := sch.Elem.(*schema.Resource); ok && segs[i+1].Type == fieldpath.SegmentField {
+			w.schemas = elem.Schema
+			return i, true
 		}
 		w.unresolved(segs[i+1:])
 		return i, false

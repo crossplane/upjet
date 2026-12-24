@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	diffv1alpha1 "github.com/crossplane/upjet/v2/proto/diff/v1alpha1"
 )
 
@@ -66,6 +67,14 @@ func testResource() *config.Resource {
 				"encryption_config": {Type: schema.TypeList, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
 					"kms_key_id": {Type: schema.TypeString},
 				}}},
+				"settings": {Type: conversiontfjson.SchemaTypeObject, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+					"encryption_config": {Type: schema.TypeList, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+						"kms_key_id": {Type: schema.TypeString},
+					}}},
+					"key_ring": {Type: schema.TypeList, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+						"kms_key_id": {Type: schema.TypeString},
+					}}},
+				}}},
 				"exclusion": {Type: schema.TypeList, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
 					"resource_tags": {Type: schema.TypeList, Elem: &schema.Schema{Type: schema.TypeMap, Elem: &schema.Schema{Type: schema.TypeString}}},
 				}}},
@@ -79,6 +88,7 @@ func testResource() *config.Resource {
 		SchemaElementOptions: config.SchemaElementOptions{},
 	}
 	r.SchemaElementOptions.SetEmbeddedObject("encryption_config")
+	r.SchemaElementOptions.SetEmbeddedObject("settings.encryption_config")
 	return r
 }
 
@@ -604,6 +614,19 @@ func TestPlanResponseOrigin(t *testing.T) {
 			declared: map[string]any{"tags": map[string]any{"[foo]": "b"}},
 			want: []*diffv1alpha1.FieldChange{{
 				Field:   "spec.forProvider.tags.[foo]",
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+				Actual:  str("a"),
+				Planned: str("b"),
+			}},
+		},
+		"DottedMapKeyContainingBracket": {
+			reason: "A map key that contains both a period and a bracket has no bracketed form that reads back as the same key, so it keeps the plain form too.",
+			d: &tf.InstanceDiff{Attributes: map[string]*tf.ResourceAttrDiff{
+				"tags.a.b[0]": {Old: "a", New: "b"},
+			}},
+			declared: map[string]any{"tags": map[string]any{"a.b[0]": "b"}},
+			want: []*diffv1alpha1.FieldChange{{
+				Field:   "spec.forProvider.tags.a.b[0]",
 				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
 				Actual:  str("a"),
 				Planned: str("b"),

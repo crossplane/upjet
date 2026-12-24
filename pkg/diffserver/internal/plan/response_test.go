@@ -98,6 +98,28 @@ func TestUnresolvedChange(t *testing.T) {
 				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
 			},
 		},
+		"EmbeddedObjectBeneathFrameworkObject": {
+			reason: "A plugin Framework single nested attribute has no index of its own, and a singleton list beneath it still drops its index.",
+			tfPath: "settings.encryption_config[0].kms_key_id",
+			exists: true,
+			want: &diffv1alpha1.FieldChange{
+				Field:   "spec.forProvider.settings.encryptionConfig.kmsKeyId",
+				Actual:  absentValue(diffv1alpha1.Absence_ABSENCE_SENSITIVE),
+				Planned: absentValue(diffv1alpha1.Absence_ABSENCE_UNRESOLVED),
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+			},
+		},
+		"GenuineListBeneathFrameworkObject": {
+			reason: "A list the CRD does not model as an embedded object keeps its index beneath a plugin Framework single nested attribute.",
+			tfPath: "settings.key_ring[1].kms_key_id",
+			exists: true,
+			want: &diffv1alpha1.FieldChange{
+				Field:   "spec.forProvider.settings.keyRing[1].kmsKeyId",
+				Actual:  absentValue(diffv1alpha1.Absence_ABSENCE_SENSITIVE),
+				Planned: absentValue(diffv1alpha1.Absence_ABSENCE_UNRESOLVED),
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+			},
+		},
 		"GenuineListKeepsTheIndex": {
 			reason: "An index into a list the CRD does not model as an embedded object still belongs to the element.",
 			tfPath: "subnet_ids[2]",
