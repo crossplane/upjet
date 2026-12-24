@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	diffv1alpha1 "github.com/crossplane/upjet/v2/proto/diff/v1alpha1"
 )
 
@@ -66,11 +67,28 @@ func testResource() *config.Resource {
 				"encryption_config": {Type: schema.TypeList, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
 					"kms_key_id": {Type: schema.TypeString},
 				}}},
+				"settings": {Type: conversiontfjson.SchemaTypeObject, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+					"encryption_config": {Type: schema.TypeList, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+						"kms_key_id": {Type: schema.TypeString},
+					}}},
+					"key_ring": {Type: schema.TypeList, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+						"kms_key_id": {Type: schema.TypeString},
+					}}},
+				}}},
+				"exclusion": {Type: schema.TypeList, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+					"resource_tags": {Type: schema.TypeList, Elem: &schema.Schema{Type: schema.TypeMap, Elem: &schema.Schema{Type: schema.TypeString}}},
+				}}},
+				"channels": {Type: schema.TypeMap, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+					"webhook": {Type: schema.TypeList, MaxItems: 1, Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+						"signing_secret": {Type: schema.TypeString, Sensitive: true},
+					}}},
+				}}},
 			},
 		},
 		SchemaElementOptions: config.SchemaElementOptions{},
 	}
 	r.SchemaElementOptions.SetEmbeddedObject("encryption_config")
+	r.SchemaElementOptions.SetEmbeddedObject("settings.encryption_config")
 	return r
 }
 
@@ -562,6 +580,19 @@ func TestPlanResponseOrigin(t *testing.T) {
 				Planned: str("prod"),
 			}},
 		},
+		"DottedMapKeyBracketed": {
+			reason: "A map key that contains a period is written in brackets, so the path reads back as the one map key rather than as nested fields.",
+			d: &tf.InstanceDiff{Attributes: map[string]*tf.ResourceAttrDiff{
+				"tags.kubernetes.io/cluster/x": {Old: "owned", New: "shared"},
+			}},
+			declared: map[string]any{"tags": map[string]any{"kubernetes.io/cluster/x": "shared"}},
+			want: []*diffv1alpha1.FieldChange{{
+				Field:   "spec.forProvider.tags[kubernetes.io/cluster/x]",
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+				Actual:  str("owned"),
+				Planned: str("shared"),
+			}},
+		},
 		"SetElementAddressedByHash": {
 			reason: "A set element is addressed by Terraform's hash rather than by a position, so it cannot be located in the declared list and the declared collection is as much as can be established.",
 			d: &tf.InstanceDiff{Attributes: map[string]*tf.ResourceAttrDiff{
@@ -573,6 +604,47 @@ func TestPlanResponseOrigin(t *testing.T) {
 				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
 				Actual:  str("80"),
 				Planned: str("443"),
+			}},
+		},
+		"MapKeyStartingWithBracket": {
+			reason: "A map key that itself starts with a bracket keeps the plain form, which fails to parse rather than reading back as another key.",
+			d: &tf.InstanceDiff{Attributes: map[string]*tf.ResourceAttrDiff{
+				"tags.[foo]": {Old: "a", New: "b"},
+			}},
+			declared: map[string]any{"tags": map[string]any{"[foo]": "b"}},
+			want: []*diffv1alpha1.FieldChange{{
+				Field:   "spec.forProvider.tags.[foo]",
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+				Actual:  str("a"),
+				Planned: str("b"),
+			}},
+		},
+		"DottedMapKeyContainingBracket": {
+			reason: "A map key that contains both a period and a bracket has no bracketed form that reads back as the same key, so it keeps the plain form too.",
+			d: &tf.InstanceDiff{Attributes: map[string]*tf.ResourceAttrDiff{
+				"tags.a.b[0]": {Old: "a", New: "b"},
+			}},
+			declared: map[string]any{"tags": map[string]any{"a.b[0]": "b"}},
+			want: []*diffv1alpha1.FieldChange{{
+				Field:   "spec.forProvider.tags.a.b[0]",
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+				Actual:  str("a"),
+				Planned: str("b"),
+			}},
+		},
+		"DottedMapKeyInListOfMaps": {
+			reason: "A list whose elements are maps, such as exclusion.resource_tags of aws_accessanalyzer_analyzer, has its map key after the index, and a key that contains a period is written in brackets there too.",
+			d: &tf.InstanceDiff{Attributes: map[string]*tf.ResourceAttrDiff{
+				"exclusion.0.resource_tags.0.kubernetes.io/cluster/x": {Old: "owned", New: "shared"},
+			}},
+			declared: map[string]any{"exclusion": []any{map[string]any{
+				"resource_tags": []any{map[string]any{"kubernetes.io/cluster/x": "shared"}},
+			}}},
+			want: []*diffv1alpha1.FieldChange{{
+				Field:   "spec.forProvider.exclusion[0].resourceTags[0][kubernetes.io/cluster/x]",
+				Origin:  diffv1alpha1.Origin_ORIGIN_DESIRED_STATE,
+				Actual:  str("owned"),
+				Planned: str("shared"),
 			}},
 		},
 		"UnknownAttributeCarriedThrough": {
