@@ -329,7 +329,12 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 	if isSlice {
 		fieldPathIndex--
 	}
-	f.CRDPaths[fieldPathIndex] = f.TransformedName
+	// A JSON tag override renames the emitted field, so the path must follow it.
+	pathName := f.TransformedName
+	if o := f.Comment.UpjetOptions.FieldJSONTag; o != nil && o.Name() != "" {
+		pathName = o.Name()
+	}
+	f.CRDPaths[fieldPathIndex] = pathName
 	cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), traverser.FieldPathWithWildcard(f.CRDPaths))
 	if f.Schema.Optional {
 		f.FieldType = types.NewPointer(f.FieldType)
