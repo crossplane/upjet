@@ -874,6 +874,75 @@ func TestBuild(t *testing.T) {
 	}
 }
 
+func TestSensitiveFieldPathsMatchJSONTags(t *testing.T) {
+	cfg := &config.Resource{
+		Name: "test_resource",
+		TerraformResource: &schema.Resource{
+			Schema: map[string]*schema.Schema{
+				"gcp_storage_config": {
+					Type:     schema.TypeList,
+					Optional: true,
+					Elem: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"gcp_json_credentials": {
+								Type:      schema.TypeString,
+								Optional:  true,
+								Sensitive: true,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	got, err := NewBuilder(types.NewPackage("example", ""), CRDScopeCluster).Build(cfg)
+	if err != nil {
+		t.Fatalf("Build(...): unexpected error: %v", err)
+	}
+
+	const wantPath = "gcpStorageConfig[*].gcpjsonCredentialsSecretRef"
+	fieldPaths := cfg.Sensitive.GetFieldPaths()
+	if diff := cmp.Diff(wantPath, fieldPaths["gcp_storage_config[*].gcp_json_credentials"]); diff != "" {
+		t.Errorf("sensitive field path mismatch (-want +got):\n%s", diff)
+	}
+	var nestedParameters string
+	for _, typ := range got.Types {
+		if typ.Obj().Name() == "GCPStorageConfigParameters" {
+			nestedParameters = typ.Obj().String()
+			break
+		}
+	}
+	if strings.Contains(nestedParameters, `json:"gcpJsonCredentialsSecretRef,omitempty"`) {
+		t.Errorf("generated nested parameters do not use the JSON tag matching the connection mapping: %s", nestedParameters)
+	}
+}
+
+func TestSensitiveListFieldPathsMatchJSONTags(t *testing.T) {
+	cfg := &config.Resource{
+		Name: "test_resource",
+		TerraformResource: &schema.Resource{
+			Schema: map[string]*schema.Schema{
+				"credentials": {
+					Type:      schema.TypeList,
+					Optional:  true,
+					Sensitive: true,
+					Elem:      &schema.Schema{Type: schema.TypeString},
+				},
+			},
+		},
+	}
+
+	if _, err := NewBuilder(types.NewPackage("example", ""), CRDScopeCluster).Build(cfg); err != nil {
+		t.Fatalf("Build(...): unexpected error: %v", err)
+	}
+
+	const wantPath = "credentialsSecretRef[*]"
+	if diff := cmp.Diff(wantPath, cfg.Sensitive.GetFieldPaths()["credentials[*]"]); diff != "" {
+		t.Errorf("sensitive list field path mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestBuildFieldTypeOverride(t *testing.T) {
 	type want struct {
 		forProvider  string
