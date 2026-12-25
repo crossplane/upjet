@@ -56,6 +56,10 @@ type Field struct {
 	// Sensitive is set if this Field holds sensitive data and is thus
 	// generated as a secret reference.
 	Sensitive bool
+	// Immutable is set if the Terraform argument of this Field cannot be
+	// changed without replacing the external resource, and says whether
+	// that is always or only under some condition.
+	Immutable config.ImmutabilityKind
 }
 
 // getDocString tries to extract the documentation string for the specified
@@ -156,6 +160,7 @@ func NewField(g *Builder, cfg *config.Resource, r *resource, sch *schema.Schema,
 	f.CRDPaths = append(xpPath, f.Name.LowerCamelComputed) //nolint:gocritic
 	// Canonical paths, e.g. {"LifecycleRule", "Transition", "Days"}
 	f.CanonicalPaths = append(names[1:], f.Name.Camel) //nolint:gocritic
+	f.Immutable = cfg.ImmutableFields[traverser.FieldPath(f.TerraformPaths)]
 
 	for _, ignoreField := range cfg.LateInitializer.IgnoredFields {
 		// Convert configuration input from Terraform path to canonical path
@@ -396,6 +401,7 @@ func (f *Field) AddToResource(g *Builder, r *resource, typeNames *TypeNames, opt
 		}
 		r.addParameterField(f, field)
 		r.addInitField(f, field, g, typeNames.InitTypeName, initProviderOverrides.TagOverrides)
+		g.addImmutableField(field, f.Immutable)
 	}
 
 	if f.Reference != nil {
