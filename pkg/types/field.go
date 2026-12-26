@@ -285,10 +285,11 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 	f.Sensitive = true
 
 	if IsObservation(f.Schema) {
-		// A collection of collections keeps its strings one level deeper than the
-		// secret keys are built for, so its values cannot be extracted into the
-		// connection secret at all. Reject it here rather than on every Observe.
-		if hasCollectionElements(f.FieldType) {
+		// The values of a sensitive observation are read out of the terraform
+		// state into the connection secret by field path, and that extraction
+		// descends exactly one level below the value it is handed. Reject the
+		// shapes whose strings sit deeper, rather than failing every Observe.
+		if sensitiveStringsUnreachable(f.FieldType) {
 			return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
 		}
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), "status.atProvider."+traverser.FieldPathWithWildcard(f.CRDPaths))
@@ -357,21 +358,37 @@ func isSensitiveCapableType(t types.Type) bool {
 	}
 }
 
-// hasCollectionElements reports whether t is a collection whose elements are
-// collections again. Their string leaves sit one level below where secret keys
-// are built, so the sensitive values of such a field cannot be extracted.
-func hasCollectionElements(t types.Type) bool {
-	var elem types.Type
+// sensitiveStringsUnreachable reports whether a sensitive collection field keeps
+// its strings deeper than the extraction into the connection secret can reach.
+//
+// That extraction descends exactly one level below the value it is handed, and
+// what it is handed depends on the field: the builder appends a wildcard to a
+// list or set, so extraction sees one element at a time, but not to a map, so
+// extraction sees the whole map. A map field therefore supports only strings as
+// values, while a list also supports elements that are collections of strings.
+func sensitiveStringsUnreachable(t types.Type) bool {
 	switch c := t.(type) {
 	case *types.Map:
-		elem = c.Elem()
+		return !isStringLeaf(c.Elem())
 	case *types.Slice:
-		elem = c.Elem()
+		switch e := c.Elem().(type) {
+		case *types.Map:
+			return !isStringLeaf(e.Elem())
+		case *types.Slice:
+			return !isStringLeaf(e.Elem())
+		default:
+			return false
+		}
 	default:
 		return false
 	}
-	switch elem.(type) {
-	case *types.Map, *types.Slice:
+}
+
+// isStringLeaf reports whether t holds a single string, which is the only value
+// the sensitive extraction writes into a secret key.
+func isStringLeaf(t types.Type) bool {
+	switch t.String() {
+	case "string", "*string":
 		return true
 	default:
 		return false

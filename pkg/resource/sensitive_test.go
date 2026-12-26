@@ -2332,3 +2332,63 @@ func TestExpandedTFPath(t *testing.T) {
 		})
 	}
 }
+
+// TestGetSensitiveAttributesDepth pins how far the attribute extraction walks,
+// which is the boundary the type builder enforces for sensitive observations:
+// the wildcard is part of the field path, and only the level below the value it
+// selects is read. A list of maps is extractable - the wildcard selects each map
+// and its strings become one secret key per entry - while a map of maps is not,
+// because no wildcard is emitted for a map field and the extraction is handed
+// the whole map.
+func TestGetSensitiveAttributesDepth(t *testing.T) {
+	listOfMaps := map[string]any{
+		"methods": []any{
+			map[string]any{"token": "a", "kid": "1"},
+			map[string]any{"token": "b", "kid": "2"},
+		},
+	}
+	mapOfMaps := map[string]any{
+		"pairs": map[string]any{
+			"first":  map[string]any{"token": "a"},
+			"second": map[string]any{"token": "b"},
+		},
+	}
+	cases := map[string]struct {
+		args map[string]any
+		path string
+		want map[string][]byte
+		err  error
+	}{
+		"ListOfMapsWithWildcard": {
+			args: listOfMaps,
+			path: "methods[*]",
+			want: map[string][]byte{
+				prefixAttribute + "methods.0.token": []byte("a"),
+				prefixAttribute + "methods.0.kid":   []byte("1"),
+				prefixAttribute + "methods.1.token": []byte("b"),
+				prefixAttribute + "methods.1.kid":   []byte("2"),
+			},
+		},
+		"ListOfMapsWithoutWildcard": {
+			args: listOfMaps,
+			path: "methods",
+			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "methods"),
+		},
+		"MapOfMapsWithoutWildcard": {
+			args: mapOfMaps,
+			path: "pairs",
+			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "pairs"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, gotErr := GetSensitiveAttributes(tc.args, map[string]string{tc.path: ""})
+			if diff := cmp.Diff(tc.err, gotErr, test.EquateErrors()); diff != "" {
+				t.Fatalf("GetSensitiveAttributes(...): -want error, +got error: %s", diff)
+			}
+			if diff := cmp.Diff(tc.want, out); diff != "" {
+				t.Errorf("GetSensitiveAttributes(...) out = %v, want %v", out, tc.want)
+			}
+		})
+	}
+}
