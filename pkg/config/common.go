@@ -107,7 +107,7 @@ func DefaultResource(name string, terraformSchema *schema.Resource, terraformPlu
 // MoveToStatus moves given fields and their leaf fields to the status as
 // a whole. It's used mostly in cases where there is a field that is
 // represented as a separate CRD, hence you'd like to remove that field from
-// spec.
+// spec. Field paths missing from the schema are skipped.
 func MoveToStatus(sch *schema.Resource, fieldpaths ...string) {
 	for _, f := range fieldpaths {
 		s := GetSchema(sch, f)
