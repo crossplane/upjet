@@ -2333,13 +2333,14 @@ func TestExpandedTFPath(t *testing.T) {
 	}
 }
 
-// TestGetSensitiveAttributesDepth pins how far the attribute extraction walks,
-// which is the boundary the type builder enforces for sensitive observations:
-// the wildcard is part of the field path, and only the level below the value it
-// selects is read. A list of maps is extractable - the wildcard selects each map
-// and its strings become one secret key per entry - while a map of maps is not,
-// because no wildcard is emitted for a map field and the extraction is handed
-// the whole map.
+// TestGetSensitiveAttributesDepth pins how far the attribute extraction walks:
+// it reads a string, or one level of a collection below the value it is handed,
+// and never recurses. Which value it is handed is decided by the wildcard, and
+// this is the boundary the type builder enforces for sensitive observations. A
+// list of maps and a map of objects are both reached through a wildcard, so one
+// element is handed in at a time and its strings become one key per entry. A map
+// of maps gets no wildcard, so the whole map is handed in and its values sit one
+// level too deep.
 func TestGetSensitiveAttributesDepth(t *testing.T) {
 	listOfMaps := map[string]any{
 		"methods": []any{
@@ -2349,6 +2350,12 @@ func TestGetSensitiveAttributesDepth(t *testing.T) {
 	}
 	mapOfMaps := map[string]any{
 		"pairs": map[string]any{
+			"first":  map[string]any{"token": "a"},
+			"second": map[string]any{"token": "b"},
+		},
+	}
+	mapOfObjects := map[string]any{
+		"bundle": map[string]any{
 			"first":  map[string]any{"token": "a"},
 			"second": map[string]any{"token": "b"},
 		},
@@ -2378,6 +2385,23 @@ func TestGetSensitiveAttributesDepth(t *testing.T) {
 			args: mapOfMaps,
 			path: "pairs",
 			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "pairs"),
+		},
+		// A map of objects is reached through a wildcard, so the extraction sees
+		// one object at a time and writes one key per field of it.
+		"MapOfObjectsWithWildcard": {
+			args: mapOfObjects,
+			path: "bundle[*]",
+			want: map[string][]byte{
+				prefixAttribute + "bundle.first.token":  []byte("a"),
+				prefixAttribute + "bundle.second.token": []byte("b"),
+			},
+		},
+		// A scalar that is not a string fails the string assertion, which is why
+		// the type builder rejects it instead of generating it.
+		"NotAString": {
+			args: map[string]any{"ok": true},
+			path: "ok",
+			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "ok"),
 		},
 	}
 	for name, tc := range cases {

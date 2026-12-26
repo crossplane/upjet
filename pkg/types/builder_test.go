@@ -509,6 +509,57 @@ func TestBuild(t *testing.T) {
 				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "map[string][]string", "Methods"), `cannot build the Types for resource "test_resource"`),
 			},
 		},
+		// A map of objects does get a wildcard, so extraction is handed one object
+		// at a time and reads its string fields, like a list of objects. Rejecting
+		// it would block a schema that has always generated.
+		"Valid_Sensitive_Observation_Map_of_Object": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeMap,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"token": {
+											Type:      schema.TypeString,
+											Computed:  true,
+											Sensitive: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// A scalar that is not a string can never be extracted into the secret.
+		"Invalid_Sensitive_Observation_Bool": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeBool,
+								Computed:  true,
+								Sensitive: true,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "*bool", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
 		"References": {
 			args: args{
 				crdScope: CRDScopeCluster,

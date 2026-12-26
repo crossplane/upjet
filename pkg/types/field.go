@@ -286,10 +286,14 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 
 	if IsObservation(f.Schema) {
 		// The values of a sensitive observation are read out of the terraform
-		// state into the connection secret by field path, and that extraction
-		// descends exactly one level below the value it is handed. Reject the
-		// shapes whose strings sit deeper, rather than failing every Observe.
-		if sensitiveStringsUnreachable(f.FieldType) {
+		// state into the connection secret by field path. That read takes a
+		// string, or one level of a collection below it, and does not recurse.
+		// Which value it is handed depends on the path the builder produced: a
+		// list, set or map of objects carries a wildcard and is read one element
+		// at a time, a map of primitives does not and is read as a whole. Reject
+		// the shapes whose strings sit past that point, rather than failing every
+		// Observe.
+		if sensitiveStringsUnreachable(f.FieldType, hasElementWildcard(f.TerraformPaths)) {
 			return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
 		}
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), "status.atProvider."+traverser.FieldPathWithWildcard(f.CRDPaths))
@@ -358,29 +362,40 @@ func isSensitiveCapableType(t types.Type) bool {
 	}
 }
 
-// sensitiveStringsUnreachable reports whether a sensitive collection field keeps
-// its strings deeper than the extraction into the connection secret can reach.
-//
-// That extraction descends exactly one level below the value it is handed, and
-// what it is handed depends on the field: the builder appends a wildcard to a
-// list or set, so extraction sees one element at a time, but not to a map, so
-// extraction sees the whole map. A map field therefore supports only strings as
-// values, while a list also supports elements that are collections of strings.
-func sensitiveStringsUnreachable(t types.Type) bool {
+// hasElementWildcard reports whether the builder appended a wildcard to the
+// terraform path. It does so for a list, a set and a map whose elements are
+// objects, which means the sensitive extraction is handed one element of the
+// collection instead of the collection itself.
+func hasElementWildcard(tfPath []string) bool {
+	return len(tfPath) > 0 && tfPath[len(tfPath)-1] == traverser.FieldPathWildcard
+}
+
+// sensitiveStringsUnreachable reports whether a sensitive observation keeps its
+// strings deeper than the extraction into the connection secret can reach. The
+// extraction reads a string, or one level of a collection below the value it is
+// handed, and does not recurse. elementWise says whether it is handed an
+// element or the whole collection.
+func sensitiveStringsUnreachable(t types.Type, elementWise bool) bool {
+	if elementWise {
+		switch c := t.(type) {
+		case *types.Map:
+			t = c.Elem()
+		case *types.Slice:
+			t = c.Elem()
+		}
+	}
 	switch c := t.(type) {
 	case *types.Map:
 		return !isStringLeaf(c.Elem())
 	case *types.Slice:
-		switch e := c.Elem().(type) {
-		case *types.Map:
-			return !isStringLeaf(e.Elem())
-		case *types.Slice:
-			return !isStringLeaf(e.Elem())
-		default:
-			return false
-		}
-	default:
+		return !isStringLeaf(c.Elem())
+	case *types.Named, *types.Struct:
+		// A generated object: the extraction reads its fields, and whether all of
+		// those are strings is not a question this guard answers. List-of-object
+		// observations have always been generated on that basis.
 		return false
+	default:
+		return !isStringLeaf(t)
 	}
 }
 
