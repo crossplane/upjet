@@ -28,6 +28,8 @@ const (
 	errFmtInvalidSSAConfiguration = "invalid server-side apply merge strategy configuration: Field schema for %q is of type %q and the specified configuration must only set %q"
 	errFmtUnsupportedSSAField     = "cannot configure the server-side apply merge strategy for %q: Configuration can only be specified for lists, sets or maps"
 	errFmtMissingListMapKeys      = "server-side apply merge strategy configuration for %q belongs to a list of type map but list map keys configuration is missing"
+
+	errFmtUnsupportedSensitiveFieldType = `got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`
 )
 
 var parentheses = regexp.MustCompile(`\(([^)]+)\)`)
@@ -283,6 +285,12 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 	f.Sensitive = true
 
 	if IsObservation(f.Schema) {
+		// A collection of collections keeps its strings one level deeper than the
+		// secret keys are built for, so its values cannot be extracted into the
+		// connection secret at all. Reject it here rather than on every Observe.
+		if hasCollectionElements(f.FieldType) {
+			return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
+		}
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), "status.atProvider."+traverser.FieldPathWithWildcard(f.CRDPaths))
 		// Drop an observation field from schema if it is sensitive.
 		// Data will be stored in connection details secret
@@ -297,9 +305,8 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), traverser.FieldPathWithWildcard(f.CRDPaths)+sfx)
 	}
 	// todo(turkenh): do we need to support other field types as sensitive?
-	if f.FieldType.String() != "string" && f.FieldType.String() != "*string" && f.FieldType.String() != "[]string" &&
-		f.FieldType.String() != "[]*string" && f.FieldType.String() != "map[string]string" && f.FieldType.String() != "map[string]*string" {
-		return nil, false, fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, f.FieldType.String(), f.FieldNameCamel)
+	if !isSensitiveCapableType(f.FieldType) {
+		return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
 	}
 	// Replace a parameter field with secretKeyRef if it is sensitive.
 	// If it is an observation field, it will be dropped.
@@ -337,6 +344,38 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 	}
 
 	return f, false, nil
+}
+
+// isSensitiveCapableType reports whether values of t can be carried through a
+// Secret, whose keys hold strings.
+func isSensitiveCapableType(t types.Type) bool {
+	switch t.String() {
+	case "string", "*string", "[]string", "[]*string", "map[string]string", "map[string]*string":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasCollectionElements reports whether t is a collection whose elements are
+// collections again. Their string leaves sit one level below where secret keys
+// are built, so the sensitive values of such a field cannot be extracted.
+func hasCollectionElements(t types.Type) bool {
+	var elem types.Type
+	switch c := t.(type) {
+	case *types.Map:
+		elem = c.Elem()
+	case *types.Slice:
+		elem = c.Elem()
+	default:
+		return false
+	}
+	switch elem.(type) {
+	case *types.Map, *types.Slice:
+		return true
+	default:
+		return false
+	}
 }
 
 // NewReferenceField returns a constructed reference Field object.

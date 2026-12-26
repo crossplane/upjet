@@ -446,6 +446,48 @@ func TestBuild(t *testing.T) {
 				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "*float64", "Key1"), `cannot build the Types for resource "test_resource"`),
 			},
 		},
+		"Invalid_Sensitive_Observation_Map_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeMap,
+								Computed:  true,
+								Sensitive: true,
+								Elem:      schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "map[string]map[string]string", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		"Invalid_Sensitive_Observation_List_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem:      schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "[]map[string]string", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
 		"References": {
 			args: args{
 				crdScope: CRDScopeCluster,
