@@ -320,7 +320,7 @@ func proposedNewNestingList(schema nestedSchema, prior, config tftypes.Value) tf
 		switch schema := schema.(type) {
 		case rschema.Block:
 			if config.Type().Is(tftypes.Tuple{}) {
-				var elementTypes []tftypes.Type
+				elementTypes := make([]tftypes.Type, 0, len(newVals))
 				for _, val := range newVals {
 					elementTypes = append(elementTypes, val.Type())
 				}
@@ -333,7 +333,7 @@ func proposedNewNestingList(schema nestedSchema, prior, config tftypes.Value) tf
 
 		case rschema.Schema:
 			if config.Type().Is(tftypes.Tuple{}) {
-				var elementTypes []tftypes.Type
+				elementTypes := make([]tftypes.Type, 0, len(newVals))
 				for _, val := range newVals {
 					elementTypes = append(elementTypes, val.Type())
 				}
@@ -478,7 +478,7 @@ func proposedNewObjectAttributes(schema rschema.NestedAttribute, prior, config t
 		rs[k] = rat
 	}
 
-	return tftypes.NewValue(schema.GetType().TerraformType(context.TODO()), proposedNewAttributes(rs, prior, config))
+	return tftypes.NewValue(schema.GetNestedObject().Type().TerraformType(context.TODO()), proposedNewAttributes(rs, prior, config))
 }
 
 func proposedNewAttributes(attrs map[string]rschema.Attribute, prior, config tftypes.Value) map[string]tftypes.Value {
@@ -490,7 +490,9 @@ func proposedNewAttributes(attrs map[string]rschema.Attribute, prior, config tft
 	for name, attr := range attrs {
 		var priorV tftypes.Value
 		if prior.IsNull() {
-			priorV = tftypes.NewValue(priorMap[name].Type(), nil)
+			// prior.As silently fails on null values, leaving priorMap empty.
+			// Derive the null value's type from the schema instead of priorMap.
+			priorV = tftypes.NewValue(attr.GetType().TerraformType(context.TODO()), nil)
 		} else {
 			priorV = priorMap[name]
 		}

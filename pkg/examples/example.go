@@ -24,6 +24,7 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/registry/reference"
 	"github.com/crossplane/upjet/v2/pkg/resource/json"
 	tjtypes "github.com/crossplane/upjet/v2/pkg/types"
+	"github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	"github.com/crossplane/upjet/v2/pkg/types/name"
 )
 
@@ -203,8 +204,28 @@ func (eg *Generator) writeManifest(writer io.Writer, pm *reference.PavedWithMani
 	if err := pm.Paved.SetValue("metadata.name", pm.ExampleName); err != nil {
 		return errors.Wrapf(err, `cannot set "metadata.name" for resource %q:%s`, pm.Config.Name, pm.ExampleName)
 	}
-	u := pm.Paved.UnstructuredContent()
-	buff, err := yaml.Marshal(u)
+
+	// Keep the shared manifest array-shaped for references resolved while other
+	// examples are written, and flatten only the copy serialized to YAML.
+	raw, err := pm.Paved.MarshalJSON()
+	if err != nil {
+		return errors.Wrap(err, "cannot copy example resource manifest")
+	}
+	var output fieldpath.Paved
+	if err := output.UnmarshalJSON(raw); err != nil {
+		return errors.Wrap(err, "cannot copy example resource manifest")
+	}
+	params, err := output.GetValue(strings.Join(pm.ParamsPrefix, "."))
+	if err != nil {
+		return errors.Wrap(err, "cannot get parameters from paved")
+	}
+	pmParams, ok := params.(map[string]any)
+	if !ok {
+		return errors.New("paved parameters are not an object")
+	}
+	flattenSchemaTypeObjects(pmParams, pm.Config.TerraformResource)
+
+	buff, err := yaml.Marshal(output.UnstructuredContent())
 	if err != nil {
 		return errors.Wrap(err, "cannot marshal example resource manifest")
 	}
@@ -310,6 +331,46 @@ func transformFields(r *config.Resource, params map[string]any, omittedFields []
 			}
 		default:
 			params[fn.LowerCamelComputed] = v
+		}
+	}
+}
+
+func flattenSchemaTypeObjects(params map[string]any, resource *schema.Resource) {
+	fields := resource.Schema
+	if fields == nil && resource.SchemaFunc != nil {
+		fields = resource.SchemaFunc()
+	}
+	for tfName, sch := range fields {
+		crdName := name.NewFromSnake(tfName).LowerCamelComputed
+		value, ok := params[crdName]
+		if !ok {
+			continue
+		}
+
+		nested, ok := sch.Elem.(*schema.Resource)
+		if !ok {
+			continue
+		}
+		flattenNestedSchemaTypeObjects(value, nested)
+		if sch.Type != tfjson.SchemaTypeObject {
+			continue
+		}
+		values, ok := value.([]any)
+		if ok && len(values) == 1 {
+			params[crdName] = values[0]
+		}
+	}
+}
+
+func flattenNestedSchemaTypeObjects(value any, resource *schema.Resource) {
+	switch v := value.(type) {
+	case map[string]any:
+		flattenSchemaTypeObjects(v, resource)
+	case []any:
+		for _, element := range v {
+			if m, ok := element.(map[string]any); ok {
+				flattenSchemaTypeObjects(m, resource)
+			}
 		}
 	}
 }

@@ -55,6 +55,13 @@ type AsyncTracker struct {
 	tfState *tfsdk.InstanceState
 	// TF Plugin Framework instance state for TF Plugin Framework-based resources
 	fwState *tfprotov6.DynamicValue
+	// TF Plugin Framework resource identity for TF Plugin Framework-based resources.
+	// Unlike fwState, fwIdentity is not persisted or reconstructed across restarts.
+	// This is safe because CurrentIdentity is optional in ReadResourceRequest —
+	// after a restart, the first Observe sends nil CurrentIdentity, and the
+	// provider's identity interceptor populates NewIdentity from state/client
+	// data in the ReadResourceResponse, rehydrating the tracker.
+	fwIdentity *tfprotov6.ResourceIdentityData
 	// stateMark holds meta-information about the state
 	stateMark stateMark
 	// lifecycle of certain external resources are bound to a parent resource's
@@ -119,11 +126,17 @@ func (a *AsyncTracker) SetTfState(state *tfsdk.InstanceState) {
 }
 
 // SetReconstructedTfState stores the given SDKv2 Terraform InstanceState into
-// the AsyncTracker and marks the state as reconstructed.
+// the AsyncTracker and marks the state as reconstructed, unless a state with
+// a nonempty ID has already been stored.
 // MUST be only used for SDKv2 resources.
 func (a *AsyncTracker) SetReconstructedTfState(state *tfsdk.InstanceState) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// An async operation may have published valid state while reconstruction
+	// was in progress. Preserve both that state and its mark.
+	if a.tfState != nil && a.tfState.ID != "" {
+		return
+	}
 	a.tfState = state
 	a.stateMark = reconstructedState
 }
@@ -194,11 +207,21 @@ func (a *AsyncTracker) SetFrameworkTFState(state *tfprotov6.DynamicValue) {
 
 // SetReconstructedFrameworkTFState stores the given *tfprotov6.DynamicValue
 // Terraform Plugin Framework external resource reconstructed state into this
-// AsyncTracker's fwstate and marks the state as reconstructed.
+// AsyncTracker's fwstate and marks the state as reconstructed, unless a non-null
+// or unreadable state has already been stored.
 // MUST be used only for Terraform Plugin Framework resources
 func (a *AsyncTracker) SetReconstructedFrameworkTFState(state *tfprotov6.DynamicValue) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// An async operation may have published state while reconstruction was in
+	// progress. Allow reconstruction of null state, but preserve existing state
+	// if it is non-null or cannot safely be classified as null.
+	if a.fwState != nil {
+		isNull, err := a.fwState.IsNull()
+		if err != nil || !isNull {
+			return
+		}
+	}
 	a.fwState = state
 	a.stateMark = reconstructedState
 }
@@ -210,8 +233,27 @@ func (a *AsyncTracker) ResetReconstructedFrameworkTFState() {
 	defer a.mu.Unlock()
 	if a.stateMark == reconstructedState {
 		a.fwState = nil
+		a.fwIdentity = nil
 		a.stateMark = defaultState
 	}
+}
+
+// GetFrameworkIdentity returns the stored Terraform Plugin Framework resource
+// identity in this AsyncTracker as *tfprotov6.ResourceIdentityData.
+// MUST be used only for Terraform Plugin Framework resources.
+func (a *AsyncTracker) GetFrameworkIdentity() *tfprotov6.ResourceIdentityData {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fwIdentity
+}
+
+// SetFrameworkIdentity stores the given *tfprotov6.ResourceIdentityData
+// Terraform Plugin Framework resource identity into this AsyncTracker.
+// MUST be used only for Terraform Plugin Framework resources.
+func (a *AsyncTracker) SetFrameworkIdentity(id *tfprotov6.ResourceIdentityData) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fwIdentity = id
 }
 
 // OperationTrackerStore stores the AsyncTracker instances associated with the

@@ -7,20 +7,22 @@ package config
 import (
 	"context"
 	"fmt"
+	"go/types"
 	"strings"
 	"time"
 
-	xpv1 "github.com/crossplane/crossplane-runtime/v2/apis/common/v1"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/fieldpath"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
+	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
-	"github.com/pkg/errors"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
@@ -78,6 +80,27 @@ const (
 	// StructTypeGranular means that the struct supports separate managers
 	// updating individual fields.
 	StructTypeGranular StructType = "granular"
+)
+
+// ResourceType represents the upjet-based provider managed resource's
+// type such as a Terraform Plugin SDKv2 resource or CLI resource.
+type ResourceType string
+
+const (
+	// ResourceTypeTerraformSDK represents Terraform-based resources
+	// reconciled with the Terraform plugin SDKv2.
+	ResourceTypeTerraformSDK ResourceType = "tf_plugin_sdkv2"
+
+	// ResourceTypeTerraformFramework represents Terraform-based resources
+	// reconciled with the modern Terraform plugin framework.
+	ResourceTypeTerraformFramework ResourceType = "tf_plugin_framework"
+
+	// ResourceTypeTerraformCLI represents Terraform-based resources
+	// reconciled with the Terraform CLI.
+	ResourceTypeTerraformCLI ResourceType = "tf_cli"
+
+	// ResourceTypeUnknown represents an unknown type.
+	ResourceTypeUnknown ResourceType = ""
 )
 
 // SetIdentifierArgumentsFn sets the name of the resource in Terraform attributes map,
@@ -147,6 +170,12 @@ type ExternalName struct {
 	// construct this ID, i.e. "mygroup1" from external name, subscription ID
 	// from terraformProviderConfig, and others from parameters map if needed.
 	GetIDFn GetIDFn
+
+	// GetImportIDFn optionally returns the ID to pass to "terraform import".
+	// Some providers use a different ID format for import than for the state
+	// "id" field (e.g. plain text vs base64-encoded compound keys). When nil,
+	// GetIDFn is used for both import and state (preserving existing behavior).
+	GetImportIDFn GetIDFn
 
 	// OmittedFields are the ones you'd like to be removed from the schema since
 	// they are specified via external name. For example, if you set
@@ -342,7 +371,7 @@ func NewTagger(kube client.Client, fieldName string) *Tagger {
 
 // Initialize is a custom initializer for setting external tags
 func (t *Tagger) Initialize(ctx context.Context, mg xpresource.Managed) error {
-	if sets.New[xpv1.ManagementAction](mg.GetManagementPolicies()...).Equal(sets.New[xpv1.ManagementAction](xpv1.ManagementActionObserve)) {
+	if sets.New[xpv2.ManagementAction](mg.GetManagementPolicies()...).Equal(sets.New[xpv2.ManagementAction](xpv2.ManagementActionObserve)) {
 		// We don't want to add tags to the spec.forProvider if the resource is
 		// only being Observed.
 		return nil
@@ -355,8 +384,20 @@ func (t *Tagger) Initialize(ctx context.Context, mg xpresource.Managed) error {
 	if err != nil {
 		return err
 	}
+	// Note that the unmarshal below merges the external tags into the
+	// existing tags map instead of replacing it, so the user's own tags are
+	// preserved. This also means we cannot compare the paved bytes to decide
+	// whether anything changed; we have to compare the managed resource
+	// itself, before and after the merge.
+	before := mg.DeepCopyObject()
 	if err := json.Unmarshal(pavedByte, mg); err != nil {
 		return err
+	}
+	if equality.Semantic.DeepEqual(before, mg) {
+		// The external tags are already in the spec. Initialize is called on
+		// every reconcile, so without this check we would issue a no-op update
+		// request for every managed resource on every poll.
+		return nil
 	}
 	if err := t.kube.Update(ctx, mg); err != nil {
 		return err
@@ -384,6 +425,9 @@ func setExternalTagsWithPaved(externalTags map[string]string, paved *fieldpath.P
 type InjectedKey struct {
 	Key          string
 	DefaultValue string
+	// Description is the OpenAPI schema description for the injected list-map key field.
+	// If empty, defaults to a standard description about server-side apply merge behavior.
+	Description string
 }
 
 // ListMapKeys is the list map keys when the server-side apply merge strategy
@@ -501,6 +545,39 @@ type Resource struct {
 	// version management also relies on the PreviousVersions.
 	PreviousVersions []string
 
+	// SingletonListVersions is the subset of this resource's served API
+	// versions (Version and/or entries of PreviousVersions) whose generated
+	// CRD Go types predate the singleton-list-to-embedded-object conversion:
+	// at the paths in TFListConversionPaths(), these versions' types still
+	// declare a Terraform-shaped list rather than an embedded object.
+	//
+	// A version's shape is a historical fact fixed at the point its CRD type
+	// was last (re)generated, and previous versions are loaded as-is from
+	// their committed source rather than regenerated - see
+	// VersionGenerator.InsertPreviousObjects - so it cannot be recovered by
+	// inspecting the current Terraform schema or SchemaElementOptions, both
+	// of which only describe the shape Version uses today. Provider
+	// maintainers are expected to record it explicitly, at the same point
+	// they already configure Version/PreviousVersions/CRDStorageVersion for
+	// a resource whose CRD once used the legacy shape.
+	//
+	// Defaults to empty, which is correct whenever every served version
+	// shares the same shape - the common case, and always true for a
+	// resource with a single served version. It only needs an entry for a
+	// version that is both currently served and genuinely legacy-shaped;
+	// a version that predates the embedding but is no longer served needs no
+	// entry, since it can never appear in a request.
+	//
+	// Consumers that need to exchange data with the Terraform layer at a
+	// specific served version - such as upjet's diff server, which can be
+	// asked to plan any served version rather than only the one the
+	// controller reconciles - use this to decide, per request, whether the
+	// singleton-list conversion applies: skip it for a version listed here,
+	// and apply it (constructing it from TFListConversionPaths() if the
+	// reconciler's own TerraformConversions does not already carry it)
+	// otherwise.
+	SingletonListVersions []string
+
 	// servedVersions specifies which API versions should be served by the API server.
 	// If empty or nil, all versions (Version + PreviousVersions) are served by default
 	// for backward compatibility. This allows explicit control over which versions are
@@ -565,6 +642,7 @@ type Resource struct {
 
 	// InitializerFns specifies the initializer functions to be used
 	// for this Resource.
+	// Each initializer must save any changes it makes to the managed resource.
 	InitializerFns []NewInitializerFn
 
 	// OperationTimeouts allows configuring resource operation timeouts.
@@ -698,6 +776,11 @@ type Resource struct {
 	// the Terraform Plugin SDKv2 client.
 	useTerraformPluginFrameworkClient bool
 
+	// overrideGeneratedFieldType allows to manually override the type for the
+	// generated field of a Resource at the specified Terraform path.
+	// We only support type overrides for scalar fields currently.
+	overrideGeneratedFieldType map[string]types.Type
+
 	// OverrideFieldNames allows to manually override the relevant field name to
 	// avoid possible Go struct name conflicts that may occur after Multiversion
 	// CRDs support. During field generation, there may be fields with the same
@@ -737,6 +820,77 @@ type Resource struct {
 	// silently modify resource data without notifying the management layer
 	// (e.g., sanitized XML fields).
 	UpdateLoopPrevention UpdateLoopPrevention
+
+	// AutoConversionRegistrationOptions controls the automatic registration of
+	// API version conversion functions based on detected CRD schema changes.
+	// See RegisterAutoConversions and ExcludeTypeChangesFromIdentity
+	// for details on how these options are used.
+	AutoConversionRegistrationOptions AutoConversionRegistrationOptions
+}
+
+// AutoConversionRegistrationOptions configures how automatic conversion function registration
+// behaves for a specific resource. This allows fine-grained control over the automatic
+// conversion system that detects breaking changes and registers appropriate conversions.
+//
+// The automatic conversion system (see pkg/config/conversion.go) processes CRD schema changes
+// and registers conversion functions for:
+// - Field additions/deletions (using annotation-based persistence)
+// - Type changes (string↔number, string↔boolean)
+//
+// This struct provides three control mechanisms:
+// 1. Complete opt-out via SkipAutoRegistration
+// 2. Exclusion of specific paths from auto-registration
+// 3. Tracking of paths excluded from identity conversion (populated automatically)
+//
+// Note: IdentityConversionExcludePaths is automatically populated by
+// ExcludeTypeChangesFromIdentity and should not be manually set.
+type AutoConversionRegistrationOptions struct {
+	// SkipAutoRegistration completely disables automatic conversion registration for this resource.
+	// When true, the resource will be skipped by RegisterAutoConversions.
+	//
+	// Use this when:
+	//   - The resource has complex custom conversions that cannot be auto-generated
+	//   - You want full manual control over all conversions for this resource
+	//   - The automatic system produces incorrect conversions for this resource
+	//
+	// Default: false (auto-registration enabled)
+	SkipAutoRegistration bool
+
+	// IdentityConversionExcludePaths contains field paths that should be excluded from
+	// identity conversion because their types changed between API versions.
+	//
+	// This field is AUTOMATICALLY POPULATED by ExcludeTypeChangesFromIdentity
+	// and should not be manually set by resource configurations. It is used by:
+	//   - Identity converters to skip type-changed fields during copying
+	//   - Singleton list converters to avoid incompatible type conversions
+	//
+	// The paths in this slice use Terraform schema format (without spec.forProvider prefix).
+	// Example: ["instanceType", "tags[*].value"]
+	//
+	// Technical note: Type-changed fields must be excluded from identity conversion
+	// because direct field copying would fail when types don't match (e.g., copying
+	// a string value into a number field). These fields are instead handled by
+	// specialized type conversion functions.
+	IdentityConversionExcludePaths []string
+
+	// AutoRegisterExcludePaths specifies field paths that should be excluded from
+	// automatic conversion registration, even if changes are detected.
+	//
+	// Use this to override automatic registration for specific fields when:
+	//   - The automatic conversion is incorrect (e.g., wrong int vs float guess)
+	//   - You need custom conversion logic for specific fields
+	//   - You want to manually register conversions with special handling
+	//
+	// Paths must use the full CRD format including prefixes.
+	// Example: []string{"spec.forProvider.configuration", "status.atProvider.metadata"}
+	//
+	// After excluding a path, you can manually register conversions:
+	//   r.AutoConversionRegistrationOptions.AutoRegisterExcludePaths = []string{"spec.forProvider.price"}
+	//   r.Conversions = append(r.Conversions,
+	//       conversion.NewFieldTypeConversion("v1beta1", "v1beta2", "spec.forProvider.price", conversion.StringToFloat),
+	//       conversion.NewFieldTypeConversion("v1beta2", "v1beta1", "spec.forProvider.price", conversion.FloatToString),
+	//   )
+	AutoRegisterExcludePaths []string
 }
 
 // UpdateLoopPrevention is an interface that defines the behavior to prevent
@@ -1098,6 +1252,46 @@ func (r *Resource) RemoveSingletonListConversion(tfPath string) bool {
 		}
 	}
 	return false
+}
+
+// OverrideScalarFieldType allows to manually override the type for the
+// generated scalar field of a Resource at the specified Terraform path.
+// The path is a Terraform field path without the wildcard segments, e.g.,
+// "x.y", even if "x" is a collection type.
+// We only support overriding types for scalar fields as of now.
+// Trying to override the type generated for a non-scalar path will result in
+// an error.
+func (r *Resource) OverrideScalarFieldType(path string, t types.Type) error {
+	if r.TerraformResource == nil {
+		return errors.Errorf("resource %q does not have a valid Terraform resource schema", r.Name)
+	}
+	s := GetSchema(r.TerraformResource, path)
+	if s == nil {
+		return errors.Errorf("path %s is not valid for the Terraform resource schema of %q", path, r.Name)
+	}
+	switch s.Type { //nolint:exhaustive // The default case handles the error cases (non-scalar paths) already.
+	case schema.TypeBool, schema.TypeFloat, schema.TypeInt, schema.TypeString:
+		r.overrideGeneratedFieldType[path] = t
+	default:
+		return errors.Errorf("field at path %q with Terraform type %s is not scalar, only scalar field types can be overridden", path, s.Type.String())
+	}
+	return nil
+}
+
+// FieldTypeOverrideConfiguration represents a configuration for a set of type
+// overrides at a specific Terraform path.
+type FieldTypeOverrideConfiguration struct {
+	ParameterTypeOverride types.Type
+}
+
+// FieldTypeOverride returns the type override configuration for the specified
+// path. The path is a Terraform field path without the wildcard segments,
+// e.g., "x.y", even if "x" is a collection type.
+// Note: This accessor is meant to be only used by the code generator.
+func (r *Resource) FieldTypeOverride(path string) FieldTypeOverrideConfiguration {
+	return FieldTypeOverrideConfiguration{
+		ParameterTypeOverride: r.overrideGeneratedFieldType[path],
+	}
 }
 
 // SetEmbeddedObject sets the EmbeddedObject for the specified key.
