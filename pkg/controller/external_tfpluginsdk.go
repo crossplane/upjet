@@ -306,6 +306,9 @@ func (c *TerraformPluginSDKConnector) ReconstructTerraformState(ctx context.Cont
 	if err != nil {
 		return terraform.Setup{}, nil, cty.NilVal, errors.Wrap(err, "failed to convert params JSON map to cty.Value")
 	}
+	// Normalize null values to empty collections to prevent panics in terraform-plugin-sdk
+	// when iterating over nested blocks that are null
+	rawConfig = normalizeNullValues(rawConfig, c.config.TerraformResource.Schema)
 
 	if opTracker.HasState() {
 		return ts, params, rawConfig, nil
