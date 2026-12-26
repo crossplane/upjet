@@ -48,7 +48,7 @@ func blockResource(sch *schema.Schema) (*schema.Resource, bool) {
 // empty value of the same cty type, and the elements of a known list, set, map
 // or (single/group-nested) object block are normalized recursively while
 // preserving the value's cty type.
-func normalizeBlockValue(val cty.Value, res *schema.Resource) cty.Value {
+func normalizeBlockValue(val cty.Value, res *schema.Resource) cty.Value { //nolint:gocyclo // one branch per cty kind is easier to follow as a unit
 	if !val.IsKnown() {
 		return val
 	}
