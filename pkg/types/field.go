@@ -20,6 +20,7 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/config"
 	"github.com/crossplane/upjet/v2/pkg/schema/traverser"
 	"github.com/crossplane/upjet/v2/pkg/types/comments"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	"github.com/crossplane/upjet/v2/pkg/types/name"
 	"github.com/crossplane/upjet/v2/pkg/types/structtag"
 )
@@ -28,6 +29,8 @@ const (
 	errFmtInvalidSSAConfiguration = "invalid server-side apply merge strategy configuration: Field schema for %q is of type %q and the specified configuration must only set %q"
 	errFmtUnsupportedSSAField     = "cannot configure the server-side apply merge strategy for %q: Configuration can only be specified for lists, sets or maps"
 	errFmtMissingListMapKeys      = "server-side apply merge strategy configuration for %q belongs to a list of type map but list map keys configuration is missing"
+
+	errFmtUnsupportedSensitiveFieldType = `got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`
 )
 
 var parentheses = regexp.MustCompile(`\(([^)]+)\)`)
@@ -283,6 +286,20 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 	f.Sensitive = true
 
 	if IsObservation(f.Schema) {
+		// The values of a sensitive observation are read out of the terraform
+		// state into the connection secret by field path. That read takes a
+		// string, or one level of a collection below it, and does not recurse.
+		// Which value it is handed depends on the path the builder produced: a
+		// list, set or map of objects carries a wildcard and is read one element
+		// at a time, a map of primitives does not and is read as a whole. Reject
+		// the shapes whose strings sit past that point, rather than failing every
+		// Observe. Judge the Terraform schema, not the generated Go type: a
+		// TypeString element carries a string in the state whatever type was
+		// generated for it, while a sensitive child dropped from the generated
+		// struct is still in the state.
+		if sensitiveSchemaUnreachable(sch, hasElementWildcard(f.TerraformPaths)) {
+			return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
+		}
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), "status.atProvider."+traverser.FieldPathWithWildcard(f.CRDPaths))
 		// Drop an observation field from schema if it is sensitive.
 		// Data will be stored in connection details secret
@@ -297,9 +314,8 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), traverser.FieldPathWithWildcard(f.CRDPaths)+sfx)
 	}
 	// todo(turkenh): do we need to support other field types as sensitive?
-	if f.FieldType.String() != "string" && f.FieldType.String() != "*string" && f.FieldType.String() != "[]string" &&
-		f.FieldType.String() != "[]*string" && f.FieldType.String() != "map[string]string" && f.FieldType.String() != "map[string]*string" {
-		return nil, false, fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, f.FieldType.String(), f.FieldNameCamel)
+	if !isSensitiveCapableType(f.FieldType) {
+		return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
 	}
 	// Replace a parameter field with secretKeyRef if it is sensitive.
 	// If it is an observation field, it will be dropped.
@@ -337,6 +353,100 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 	}
 
 	return f, false, nil
+}
+
+// isSensitiveCapableType reports whether values of t can be carried through a
+// Secret, whose keys hold strings.
+func isSensitiveCapableType(t types.Type) bool {
+	switch t.String() {
+	case "string", "*string", "[]string", "[]*string", "map[string]string", "map[string]*string":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasElementWildcard reports whether the builder appended a wildcard to the
+// terraform path. It does so for a list, a set and a map whose elements are
+// objects, which means the sensitive extraction is handed one element of the
+// collection instead of the collection itself.
+func hasElementWildcard(tfPath []string) bool {
+	return len(tfPath) > 0 && tfPath[len(tfPath)-1] == traverser.FieldPathWildcard
+}
+
+// sensitiveSchemaUnreachable reports whether the extraction of a sensitive
+// observation into the connection secret cannot reach its strings. Extraction
+// is handed one value - an element of the collection when the builder emitted
+// a wildcard, the whole value otherwise - reads a string as-is, and otherwise
+// writes one key per entry of an object or a collection, requiring every entry
+// to be a string.
+func sensitiveSchemaUnreachable(s *schema.Schema, elementWise bool) bool {
+	if elementWise {
+		return elementValuesUnreachable(s)
+	}
+	switch s.Type { //nolint:exhaustive
+	case schema.TypeString:
+		return false
+	case conversiontfjson.SchemaTypeObject:
+		// A whole object, generated as a pointer to it without a wildcard.
+		r, ok := s.Elem.(*schema.Resource)
+		return !ok || objectFieldsUnreachable(r)
+	case schema.TypeMap, schema.TypeList, schema.TypeSet:
+		// A list, a set and a map of objects carry a wildcard and take the
+		// element branch above, so this is a map whose values must themselves
+		// be strings.
+		return collectionValuesUnreachable(s.Elem)
+	default:
+		return true
+	}
+}
+
+// elementValuesUnreachable judges one element of a wildcarded collection. An
+// object element is written one key per field, a map element holds its strings
+// at the depth extraction reads, and a list element is handed over whole,
+// failing the string read.
+func elementValuesUnreachable(s *schema.Schema) bool {
+	switch et := s.Elem.(type) { //nolint:exhaustive
+	case *schema.Resource:
+		return objectFieldsUnreachable(et)
+	case *schema.Schema:
+		// A nested collection element: only a map of strings holds its
+		// strings one level down, where extraction reads.
+		if et.Type == schema.TypeMap {
+			return collectionValuesUnreachable(et.Elem)
+		}
+		return true
+	case schema.ValueType:
+		// A primitive element, or a map, whose state values are strings.
+		return et != schema.TypeString && et != schema.TypeMap
+	default:
+		return true
+	}
+}
+
+// collectionValuesUnreachable judges a map or a list handed to extraction as a
+// whole: every entry becomes a secret value by itself, so only string entries
+// reach a string. A missing element type is a map of strings: the state values
+// of such a map are strings by contract, and the generator types them so.
+func collectionValuesUnreachable(elem any) bool {
+	if elem == nil {
+		return false
+	}
+	vt, ok := elem.(schema.ValueType)
+	return !ok || vt != schema.TypeString
+}
+
+// objectFieldsUnreachable reports whether a Terraform object has a field that
+// is not a string: extraction hands every field of the object to the string
+// read, sensitive or not, so a nested collection or a non-string scalar fails
+// the read whenever the state holds a value for it.
+func objectFieldsUnreachable(r *schema.Resource) bool {
+	for _, c := range r.Schema {
+		if c.Type != schema.TypeString {
+			return true
+		}
+	}
+	return false
 }
 
 // NewReferenceField returns a constructed reference Field object.

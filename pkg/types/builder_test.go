@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 )
 
 func TestBuilder_generateTypeName(t *testing.T) {
@@ -313,6 +314,7 @@ func TestBuild(t *testing.T) {
 		validationRules string
 		err             error
 		commentChecks   map[string]func(t *testing.T, comments map[string]string)
+		typeChecks      map[string]func(t *testing.T, g Generated)
 	}
 	cases := map[string]struct {
 		args
@@ -444,6 +446,306 @@ func TestBuild(t *testing.T) {
 			},
 			want: want{
 				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "*float64", "Key1"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		"Invalid_Sensitive_Observation_Map_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeMap,
+								Computed:  true,
+								Sensitive: true,
+								Elem:      schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "map[string]map[string]string", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		"Valid_Sensitive_Observation_List_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem:      schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// A map field gets no wildcard, so extraction is handed the whole map and
+		// its values have to be strings: list values are one level too deep.
+		"Invalid_Sensitive_Observation_Map_of_List": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeMap,
+								Computed:  true,
+								Sensitive: true,
+								Elem:      schema.TypeList,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "map[string][]string", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		// A map of objects does get a wildcard, so extraction is handed one object
+		// at a time and reads its string fields, like a list of objects. Rejecting
+		// it would block a schema that has always generated.
+		"Valid_Sensitive_Observation_Map_of_Object": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeMap,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"token": {
+											Type:      schema.TypeString,
+											Computed:  true,
+											Sensitive: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// A scalar that is not a string can never be extracted into the secret.
+		"Invalid_Sensitive_Observation_Bool": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeBool,
+								Computed:  true,
+								Sensitive: true,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "*bool", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		// The embedded singleton list keeps the wildcard but generates a pointer
+		// to the object, so extraction is handed one object at a time.
+		"Valid_Sensitive_Observation_Embedded_Singleton": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					SchemaElementOptions: config.SchemaElementOptions{
+						"methods": {EmbeddedObject: true},
+					},
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"token": {
+											Type:      schema.TypeString,
+											Computed:  true,
+											Sensitive: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// A SchemaTypeObject generates a pointer to the object with no wildcard,
+		// so extraction is handed the whole object and reads its fields.
+		"Valid_Sensitive_Observation_TypeObject": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      conversiontfjson.SchemaTypeObject,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"token": {
+											Type:      schema.TypeString,
+											Computed:  true,
+											Sensitive: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// Extraction writes one secret key per field of the object it is handed,
+		// so an object field that is not a string cannot be extracted.
+		"Invalid_Sensitive_Observation_Object_with_Bool_Field": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"enabled": {
+											Type:     schema.TypeBool,
+											Computed: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "[]example.MethodsObservation", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		// A child dropped from the generated struct because it is sensitive is
+		// still in the state, where parent extraction hands it to the string
+		// read and fails on the list.
+		"Invalid_Sensitive_Observation_Object_with_Sensitive_List_Child": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"secrets": {
+											Type:      schema.TypeList,
+											Computed:  true,
+											Sensitive: true,
+											Elem:      schema.TypeString,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "[]example.MethodsObservation", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		// A TypeString child carries a string in the state whatever type is
+		// generated for it, so a StringOrBool override does not make the
+		// sensitive observation unextractable.
+		"Valid_Sensitive_Observation_Object_with_Overridden_String_Field": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: config.DefaultResource("test_resource", &schema.Resource{
+					Schema: map[string]*schema.Schema{
+						"methods": {
+							Type:      schema.TypeList,
+							Computed:  true,
+							Sensitive: true,
+							Elem: &schema.Resource{
+								Schema: map[string]*schema.Schema{
+									"token": {
+										Type:     schema.TypeString,
+										Computed: true,
+									},
+								},
+							},
+						},
+					},
+				}, nil, nil),
+				setupFunc: func(r *config.Resource) {
+					r.Kind = ""
+					if err := r.OverrideScalarFieldType("methods.token", NewStringOrBoolType()); err != nil {
+						t.Fatalf("cannot override methods.token: %v", err)
+					}
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// AddSingletonListConversion on a map path generates a pointer to the
+		// element type with no wildcard, but extraction is still handed the
+		// whole map, whose list values fail the string read.
+		"Invalid_Sensitive_Observation_Embedded_Map_of_Lists": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					SchemaElementOptions: config.SchemaElementOptions{
+						"methods": {EmbeddedObject: true},
+					},
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeMap,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Schema{
+									Type: schema.TypeList,
+									Elem: schema.TypeString,
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "*[]string", "Methods"), `cannot build the Types for resource "test_resource"`),
 			},
 		},
 		"References": {
@@ -731,6 +1033,190 @@ func TestBuild(t *testing.T) {
 // +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.__namespace__) || (has(self.initProvider) && has(self.initProvider.__namespace__))",message="spec.forProvider.namespace is a required parameter"`,
 			},
 		},
+		"Map_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"name": {
+								Type:     schema.TypeString,
+								Required: true,
+							},
+							"metadata": {
+								Type:     schema.TypeMap,
+								Required: true,
+								Elem:     schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				forProvider: `type example.Parameters struct{Metadata map[string]map[string]string "json:\"metadata,omitempty\" tf:\"metadata,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				atProvider:  `type example.Observation struct{Metadata map[string]map[string]string "json:\"metadata,omitempty\" tf:\"metadata,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				validationRules: `
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.metadata) || (has(self.initProvider) && has(self.initProvider.metadata))",message="spec.forProvider.metadata is a required parameter"
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.name) || (has(self.initProvider) && has(self.initProvider.name))",message="spec.forProvider.name is a required parameter"`,
+			},
+		},
+		"List_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"name": {
+								Type:     schema.TypeString,
+								Required: true,
+							},
+							"methods": {
+								Type:     schema.TypeList,
+								Required: true,
+								Elem:     schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				forProvider: `type example.Parameters struct{Methods []map[string]string "json:\"methods,omitempty\" tf:\"methods,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				atProvider:  `type example.Observation struct{Methods []map[string]string "json:\"methods,omitempty\" tf:\"methods,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				validationRules: `
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.methods) || (has(self.initProvider) && has(self.initProvider.methods))",message="spec.forProvider.methods is a required parameter"
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.name) || (has(self.initProvider) && has(self.initProvider.name))",message="spec.forProvider.name is a required parameter"`,
+			},
+		},
+		"Set_of_Map": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"name": {
+								Type:     schema.TypeString,
+								Required: true,
+							},
+							"methods": {
+								Type:     schema.TypeSet,
+								Required: true,
+								Elem:     schema.TypeMap,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				forProvider: `type example.Parameters struct{Methods []map[string]string "json:\"methods,omitempty\" tf:\"methods,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				atProvider:  `type example.Observation struct{Methods []map[string]string "json:\"methods,omitempty\" tf:\"methods,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				validationRules: `
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.methods) || (has(self.initProvider) && has(self.initProvider.methods))",message="spec.forProvider.methods is a required parameter"
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.name) || (has(self.initProvider) && has(self.initProvider.name))",message="spec.forProvider.name is a required parameter"`,
+			},
+		},
+		"List_of_Map_in_Resource": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"name": {
+								Type:     schema.TypeString,
+								Required: true,
+							},
+							"verification": {
+								Type:     schema.TypeList,
+								Required: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"methods": {
+											Type:     schema.TypeList,
+											Optional: false,
+											Computed: true,
+											Elem:     schema.TypeMap,
+										},
+										"status": {
+											Type:     schema.TypeString,
+											Optional: false,
+											Computed: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				forProvider: `type example.Parameters struct{Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""; Verification []example.VerificationParameters "json:\"verification,omitempty\" tf:\"verification,omitempty\""}`,
+				atProvider:  `type example.Observation struct{Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""; Verification []example.VerificationObservation "json:\"verification,omitempty\" tf:\"verification,omitempty\""}`,
+				validationRules: `
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.name) || (has(self.initProvider) && has(self.initProvider.name))",message="spec.forProvider.name is a required parameter"
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.verification) || (has(self.initProvider) && has(self.initProvider.verification))",message="spec.forProvider.verification is a required parameter"`,
+				typeChecks: map[string]func(t *testing.T, g Generated){
+					"ObservationElemMethods": func(t *testing.T, g Generated) {
+						ver := structAt(t, g.AtProviderType, "Verification")
+						if got := fieldOf(t, ver, "Methods").Type().String(); got != "[]map[string]string" {
+							t.Errorf("VerificationObservation.Methods: want []map[string]string, got %s", got)
+						}
+					},
+				},
+			},
+		},
+		"TypeMap_with_TypeList_Elem": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"name": {
+								Type:     schema.TypeString,
+								Required: true,
+							},
+							"data": {
+								Type:     schema.TypeMap,
+								Required: true,
+								Elem:     schema.TypeList,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				forProvider: `type example.Parameters struct{Data map[string][]string "json:\"data,omitempty\" tf:\"data,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				atProvider:  `type example.Observation struct{Data map[string][]string "json:\"data,omitempty\" tf:\"data,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				validationRules: `
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.data) || (has(self.initProvider) && has(self.initProvider.data))",message="spec.forProvider.data is a required parameter"
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.name) || (has(self.initProvider) && has(self.initProvider.name))",message="spec.forProvider.name is a required parameter"`,
+			},
+		},
+		"TypeMap_with_TypeSet_Elem": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"name": {
+								Type:     schema.TypeString,
+								Required: true,
+							},
+							"data": {
+								Type:     schema.TypeMap,
+								Required: true,
+								Elem:     schema.TypeSet,
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				forProvider: `type example.Parameters struct{Data map[string][]string "json:\"data,omitempty\" tf:\"data,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				atProvider:  `type example.Observation struct{Data map[string][]string "json:\"data,omitempty\" tf:\"data,omitempty\""; Name *string "json:\"name,omitempty\" tf:\"name,omitempty\""}`,
+				validationRules: `
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.data) || (has(self.initProvider) && has(self.initProvider.data))",message="spec.forProvider.data is a required parameter"
+// +kubebuilder:validation:XValidation:rule="!('*' in self.managementPolicies || 'Create' in self.managementPolicies || 'Update' in self.managementPolicies) || has(self.forProvider.name) || (has(self.initProvider) && has(self.initProvider.name))",message="spec.forProvider.name is a required parameter"`,
+			},
+		},
 		// When a field is both marked as required (via MarkAsRequired) and has a
 		// reference configured, NewReferenceField resets f.Required to false because
 		// the field is satisfiable via *Ref/*Selector. No XValidation should be emitted.
@@ -870,8 +1356,72 @@ func TestBuild(t *testing.T) {
 					checkFn(t, g.Comments)
 				})
 			}
+			for checkName, checkFn := range tc.want.typeChecks {
+				t.Run(checkName, func(t *testing.T) {
+					checkFn(t, g)
+				})
+			}
 		})
 	}
+}
+
+// structAt walks from a generated struct type through the named fields,
+// unwrapping any slices and pointers between them, and returns the struct the
+// last field's type denotes.
+func structAt(t *testing.T, start types.Type, fields ...string) *types.Struct {
+	t.Helper()
+	cur := start
+	for _, fname := range fields {
+		for {
+			switch x := cur.(type) {
+			case *types.Slice:
+				cur = x.Elem()
+				continue
+			case *types.Pointer:
+				cur = x.Elem()
+				continue
+			}
+			break
+		}
+		st, ok := cur.Underlying().(*types.Struct)
+		if !ok {
+			t.Fatalf("field %q: reached %s, not a struct", fname, cur)
+		}
+		f := fieldOf(t, st, fname)
+		cur = f.Type()
+	}
+	for {
+		switch x := cur.(type) {
+		case *types.Slice:
+			cur = x.Elem()
+			continue
+		case *types.Pointer:
+			cur = x.Elem()
+			continue
+		}
+		break
+	}
+	st, ok := cur.Underlying().(*types.Struct)
+	if !ok {
+		t.Fatalf("reached %s, not a struct", cur)
+	}
+	return st
+}
+
+// fieldOf returns the named field of a generated struct, failing if absent.
+func fieldOf(t *testing.T, st *types.Struct, name string) *types.Var {
+	t.Helper()
+	for i := 0; i < st.NumFields(); i++ {
+		if st.Field(i).Name() == name {
+			return st.Field(i)
+		}
+	}
+	var have []string
+	for i := 0; i < st.NumFields(); i++ {
+		have = append(have, st.Field(i).Name())
+	}
+	t.Fatalf("field %q not found, have: %s", name, strings.Join(have, "; "))
+	return nil
 }
 
 func TestBuildFieldTypeOverride(t *testing.T) {

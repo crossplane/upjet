@@ -2332,3 +2332,99 @@ func TestExpandedTFPath(t *testing.T) {
 		})
 	}
 }
+
+// TestGetSensitiveAttributesDepth pins how far the attribute extraction walks:
+// it reads a string, or one level of a collection below the value it is handed,
+// and never recurses. Which value it is handed is decided by the wildcard, and
+// this is the boundary the type builder enforces for sensitive observations. A
+// list of maps and a map of objects are both reached through a wildcard, so one
+// element is handed in at a time and its strings become one key per entry. A map
+// of maps gets no wildcard, so the whole map is handed in and its values sit one
+// level too deep.
+func TestGetSensitiveAttributesDepth(t *testing.T) {
+	listOfMaps := map[string]any{
+		"methods": []any{
+			map[string]any{"token": "a", "kid": "1"},
+			map[string]any{"token": "b", "kid": "2"},
+		},
+	}
+	mapOfMaps := map[string]any{
+		"pairs": map[string]any{
+			"first":  map[string]any{"token": "a"},
+			"second": map[string]any{"token": "b"},
+		},
+	}
+	mapOfObjects := map[string]any{
+		"bundle": map[string]any{
+			"first":  map[string]any{"token": "a"},
+			"second": map[string]any{"token": "b"},
+		},
+	}
+	cases := map[string]struct {
+		args map[string]any
+		path string
+		want map[string][]byte
+		err  error
+	}{
+		"ListOfMapsWithWildcard": {
+			args: listOfMaps,
+			path: "methods[*]",
+			want: map[string][]byte{
+				prefixAttribute + "methods.0.token": []byte("a"),
+				prefixAttribute + "methods.0.kid":   []byte("1"),
+				prefixAttribute + "methods.1.token": []byte("b"),
+				prefixAttribute + "methods.1.kid":   []byte("2"),
+			},
+		},
+		"ListOfMapsWithoutWildcard": {
+			args: listOfMaps,
+			path: "methods",
+			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "methods"),
+		},
+		"MapOfMapsWithoutWildcard": {
+			args: mapOfMaps,
+			path: "pairs",
+			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "pairs"),
+		},
+		// A whole object handed in, the SchemaTypeObject shape: its fields
+		// become one key each, which is why every field must be a string.
+		"WholeObjectWithoutWildcard": {
+			args: map[string]any{
+				"bundle": map[string]any{"token": "a", "kid": "1"},
+			},
+			path: "bundle",
+			want: map[string][]byte{
+				prefixAttribute + "bundle.token": []byte("a"),
+				prefixAttribute + "bundle.kid":   []byte("1"),
+			},
+		},
+		// A map of objects is reached through a wildcard, so the extraction sees
+		// one object at a time and writes one key per field of it.
+		"MapOfObjectsWithWildcard": {
+			args: mapOfObjects,
+			path: "bundle[*]",
+			want: map[string][]byte{
+				prefixAttribute + "bundle.first.token":  []byte("a"),
+				prefixAttribute + "bundle.second.token": []byte("b"),
+			},
+		},
+		// A scalar that is not a string fails the string assertion, which is why
+		// the type builder rejects it instead of generating it.
+		"NotAString": {
+			args: map[string]any{"ok": true},
+			path: "ok",
+			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "ok"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, gotErr := GetSensitiveAttributes(tc.args, map[string]string{tc.path: ""})
+			if diff := cmp.Diff(tc.err, gotErr, test.EquateErrors()); diff != "" {
+				t.Fatalf("GetSensitiveAttributes(...): -want error, +got error: %s", diff)
+			}
+			if diff := cmp.Diff(tc.want, out); diff != "" {
+				t.Errorf("GetSensitiveAttributes(...) out = %v, want %v", out, tc.want)
+			}
+		})
+	}
+}
