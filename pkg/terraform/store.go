@@ -5,11 +5,14 @@
 package terraform
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +33,7 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/config"
 	"github.com/crossplane/upjet/v2/pkg/metrics"
 	"github.com/crossplane/upjet/v2/pkg/resource"
+	"github.com/crossplane/upjet/v2/pkg/resource/json"
 )
 
 const (
@@ -337,13 +341,150 @@ func (ws *WorkspaceStore) initMetrics() {
 	}
 }
 
+// filterSensitiveInformation replaces each run of s covered by a provider
+// configuration value with a single REDACTED marker. Matches are found in the
+// original string, so a value that overlaps another one, or that is a
+// substring of the marker, cannot leave part of a secret behind.
 func (ts Setup) filterSensitiveInformation(s string) string {
-	for _, v := range ts.Configuration {
-		if str, ok := v.(string); ok && str != "" {
-			s = strings.ReplaceAll(s, str, "REDACTED")
+	values := sensitiveValues(ts.Configuration)
+	if len(values) == 0 {
+		return s
+	}
+	redact := make([]bool, len(s))
+	for _, v := range values {
+		for i := 0; ; {
+			j := strings.Index(s[i:], v)
+			if j < 0 {
+				break
+			}
+			for k := i + j; k < i+j+len(v); k++ {
+				redact[k] = true
+			}
+			i += j + 1
 		}
 	}
-	return s
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		switch {
+		case !redact[i]:
+			b.WriteByte(s[i])
+		case i == 0 || !redact[i-1]:
+			b.WriteString("REDACTED")
+		}
+	}
+	return b.String()
+}
+
+// sensitiveValues returns the distinct non-empty string values of the
+// provider configuration, including the ones nested in blocks, lists, maps and
+// struct fields, such as credentials under a list of objects or a map of
+// headers. It collects each value as the configuration holds it and as
+// main.tf.json holds it, where []byte values are base64 encoded and values
+// with their own JSON encoding use it. The configuration must not contain a
+// cycle: WriteMainTF encodes it with json.JSParser before any command whose
+// output is filtered, and that encoding cannot handle one either.
+func sensitiveValues(pc ProviderConfiguration) []string {
+	values := appendStrings(nil, reflect.ValueOf(pc))
+	// The same encoding as WriteMainTF. If it fails, there is no main.tf.json
+	// to quote, and the values above are all the output can contain.
+	if raw, err := json.JSParser.Marshal(pc); err == nil {
+		dec := json.JSParser.NewDecoder(bytes.NewReader(raw))
+		// Numbers stay json.Number, so one that does not fit a float64 cannot
+		// fail the decoding, and appendJSONStrings skips them.
+		dec.UseNumber()
+		var doc any
+		if err := dec.Decode(&doc); err == nil {
+			values = appendJSONStrings(values, doc)
+		}
+	}
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+// appendStrings appends the non-empty strings found in v, walking into
+// interfaces, pointers, map values, slices, arrays and struct fields.
+func appendStrings(values []string, v reflect.Value) []string {
+	switch v.Kind() { //nolint:exhaustive // other kinds hold no strings
+	case reflect.String:
+		if s := v.String(); s != "" {
+			values = append(values, s)
+		}
+	case reflect.Interface, reflect.Pointer:
+		if !v.IsNil() {
+			values = appendStrings(values, v.Elem())
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			values = appendStrings(values, iter.Value())
+		}
+	case reflect.Slice, reflect.Array:
+		values = appendElements(values, v)
+	case reflect.Struct:
+		values = appendFields(values, v)
+	}
+	return values
+}
+
+// appendElements appends the strings found in the elements of the slice or
+// array v. A slice or array of bytes, of any byte type, counts as one string.
+func appendElements(values []string, v reflect.Value) []string {
+	if v.Type().Elem().Kind() == reflect.Uint8 {
+		b := make([]byte, v.Len())
+		for i := range b {
+			b[i] = byte(v.Index(i).Uint()) //nolint:gosec // the element kind is Uint8, so the value fits a byte
+		}
+		if len(b) > 0 {
+			values = append(values, string(b))
+		}
+		return values
+	}
+	for i := range v.Len() {
+		values = appendStrings(values, v.Index(i))
+	}
+	return values
+}
+
+// appendFields appends the strings found in the fields of the struct v that
+// main.tf.json holds: exported fields not tagged json:"-", and the fields of
+// embedded structs, which JSON promotes even when the embedded type is
+// unexported.
+func appendFields(values []string, v reflect.Value) []string {
+	t := v.Type()
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.Tag.Get("json") == "-" {
+			continue
+		}
+		embeddedStruct := f.Anonymous && (f.Type.Kind() == reflect.Struct ||
+			f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct)
+		if !f.IsExported() && !embeddedStruct {
+			continue
+		}
+		values = appendStrings(values, v.Field(i))
+	}
+	return values
+}
+
+// appendJSONStrings appends the non-empty strings of a document decoded with
+// UseNumber, leaving out its numbers.
+func appendJSONStrings(values []string, doc any) []string {
+	switch d := doc.(type) {
+	case string:
+		if d != "" {
+			values = append(values, d)
+		}
+	case map[string]any:
+		for _, e := range d {
+			values = appendJSONStrings(values, e)
+		}
+	case []any:
+		for _, e := range d {
+			values = appendJSONStrings(values, e)
+		}
+	}
+	return values
 }
 
 func (ws *WorkspaceStore) reportTFProcesses(interval time.Duration) {
