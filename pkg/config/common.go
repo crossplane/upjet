@@ -114,11 +114,17 @@ func MoveToStatus(sch *schema.Resource, fieldpaths ...string) {
 		if s == nil {
 			continue
 		}
+		// Terraform providers can share one *schema.Schema across resources,
+		// for example for "tags". Change a copy, so that the field moves to
+		// status only in sch.
+		s = ownField(sch, f)
 		s.Optional = false
 		s.Computed = true
 
 		// We need to move all nodes of that field to status.
 		if el, ok := s.Elem.(*schema.Resource); ok {
+			el = copyResource(el)
+			s.Elem = el
 			l := make([]string, len(el.Schema))
 			i := 0
 			for fi := range el.Schema {
@@ -128,6 +134,48 @@ func MoveToStatus(sch *schema.Resource, fieldpaths ...string) {
 			MoveToStatus(el, l...)
 		}
 	}
+}
+
+// ownField copies the field at fieldpath and each block on the path, so
+// that sch owns the copies. It returns the copy of the field. The path
+// must exist, see GetSchema.
+//
+//	"a.b.c": sch.a -> copy, a.Elem -> copy, ..., b's block.c -> copy
+func ownField(sch *schema.Resource, fieldpath string) *schema.Schema {
+	fields := strings.Split(fieldpath, ".")
+	current := sch
+	for _, field := range fields[:len(fields)-1] {
+		s := copySchema(current.Schema[field])
+		res := copyResource(s.Elem.(*schema.Resource))
+		s.Elem = res
+		current.Schema[field] = s
+		current = res
+	}
+	final := fields[len(fields)-1]
+	s := copySchema(current.Schema[final])
+	current.Schema[final] = s
+	return s
+}
+
+// copySchema returns a shallow copy of s.
+func copySchema(s *schema.Schema) *schema.Schema {
+	c := *s
+	return &c
+}
+
+// copyResource returns a copy of r with its own Schema map.
+// The copy shares the field schemas with r. A nil Schema stays nil,
+// so that traversers still read SchemaFunc.
+func copyResource(r *schema.Resource) *schema.Resource {
+	c := *r
+	if r.Schema == nil {
+		return &c
+	}
+	c.Schema = make(map[string]*schema.Schema, len(r.Schema))
+	for k, v := range r.Schema {
+		c.Schema[k] = v
+	}
+	return &c
 }
 
 // MarkAsRequired marks the given fieldpaths as required without manipulating
