@@ -139,6 +139,16 @@ func TestFrameworkFieldPath(t *testing.T) {
 			path:   tftypes.NewAttributePath().WithAttributeName("tags").WithElementKeyString("Team_Name"),
 			want:   "spec.forProvider.tags.Team_Name",
 		},
+		"DottedMapKey": {
+			reason: "A map key that contains a period is written in brackets, so the path reads back as the one map key rather than as nested fields.",
+			path:   tftypes.NewAttributePath().WithAttributeName("tags").WithElementKeyString("kubernetes.io/cluster/x"),
+			want:   "spec.forProvider.tags[kubernetes.io/cluster/x]",
+		},
+		"MapKeyStartingWithBracket": {
+			reason: "A map key that itself starts with a bracket keeps the plain form, which fails to parse rather than reading back as another key.",
+			path:   tftypes.NewAttributePath().WithAttributeName("tags").WithElementKeyString("[foo]"),
+			want:   "spec.forProvider.tags.[foo]",
+		},
 		"ListIndex": {
 			reason: "A list element keeps its position.",
 			path:   tftypes.NewAttributePath().WithAttributeName("subnet_ids").WithElementKeyInt(2),
