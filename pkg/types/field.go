@@ -20,6 +20,7 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/config"
 	"github.com/crossplane/upjet/v2/pkg/schema/traverser"
 	"github.com/crossplane/upjet/v2/pkg/types/comments"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	"github.com/crossplane/upjet/v2/pkg/types/name"
 	"github.com/crossplane/upjet/v2/pkg/types/structtag"
 )
@@ -292,8 +293,11 @@ func NewSensitiveField(g *Builder, cfg *config.Resource, r *resource, sch *schem
 		// list, set or map of objects carries a wildcard and is read one element
 		// at a time, a map of primitives does not and is read as a whole. Reject
 		// the shapes whose strings sit past that point, rather than failing every
-		// Observe.
-		if sensitiveStringsUnreachable(f.FieldType, hasElementWildcard(f.TerraformPaths)) {
+		// Observe. Judge the Terraform schema, not the generated Go type: a
+		// TypeString element carries a string in the state whatever type was
+		// generated for it, while a sensitive child dropped from the generated
+		// struct is still in the state.
+		if sensitiveSchemaUnreachable(sch, hasElementWildcard(f.TerraformPaths)) {
 			return nil, false, fmt.Errorf(errFmtUnsupportedSensitiveFieldType, f.FieldType.String(), f.FieldNameCamel)
 		}
 		cfg.Sensitive.AddFieldPath(traverser.FieldPathWithWildcard(f.TerraformPaths), "status.atProvider."+traverser.FieldPathWithWildcard(f.CRDPaths))
@@ -370,76 +374,79 @@ func hasElementWildcard(tfPath []string) bool {
 	return len(tfPath) > 0 && tfPath[len(tfPath)-1] == traverser.FieldPathWildcard
 }
 
-// sensitiveStringsUnreachable reports whether a sensitive observation keeps its
-// strings deeper than the extraction into the connection secret can reach. The
-// extraction reads a string, or one level of a collection below the value it is
-// handed, and does not recurse. elementWise says whether it is handed an
-// element or the whole collection.
-func sensitiveStringsUnreachable(t types.Type, elementWise bool) bool {
-	if p, ok := t.(*types.Pointer); ok {
-		// A pointer holds the object itself: the embedded singleton list keeps
-		// the wildcard but is generated as a pointer to the object, and a
-		// SchemaTypeObject is a pointer without a wildcard. Unwrapping does not
-		// consume a level of descent, so elementWise is carried through.
-		return sensitiveStringsUnreachable(p.Elem(), elementWise)
-	}
+// sensitiveSchemaUnreachable reports whether the extraction of a sensitive
+// observation into the connection secret cannot reach its strings. Extraction
+// is handed one value - an element of the collection when the builder emitted
+// a wildcard, the whole value otherwise - reads a string as-is, and otherwise
+// writes one key per entry of an object or a collection, requiring every entry
+// to be a string.
+func sensitiveSchemaUnreachable(s *schema.Schema, elementWise bool) bool {
 	if elementWise {
-		switch c := t.(type) {
-		case *types.Map:
-			return sensitiveStringsUnreachable(c.Elem(), false)
-		case *types.Slice:
-			return sensitiveStringsUnreachable(c.Elem(), false)
-		}
+		return elementValuesUnreachable(s)
 	}
-	switch t.(type) {
-	case *types.Map, *types.Slice:
-		// Reached as a whole, so extraction reads its values directly.
-		return !isStringLeaf(collectionElem(t))
-	case *types.Named, *types.Struct:
-		// A generated object: extraction writes one secret key per field of it.
-		return objectFieldsUnreachable(t)
+	switch s.Type { //nolint:exhaustive
+	case schema.TypeString:
+		return false
+	case conversiontfjson.SchemaTypeObject:
+		// A whole object, generated as a pointer to it without a wildcard.
+		r, ok := s.Elem.(*schema.Resource)
+		return !ok || objectFieldsUnreachable(r)
+	case schema.TypeMap, schema.TypeList, schema.TypeSet:
+		// A list, a set and a map of objects carry a wildcard and take the
+		// element branch above, so this is a map whose values must themselves
+		// be strings.
+		return collectionValuesUnreachable(s.Elem)
 	default:
-		return !isStringLeaf(t)
+		return true
 	}
 }
 
-// collectionElem returns the element type of a map or slice.
-func collectionElem(t types.Type) types.Type {
-	switch c := t.(type) {
-	case *types.Map:
-		return c.Elem()
-	case *types.Slice:
-		return c.Elem()
+// elementValuesUnreachable judges one element of a wildcarded collection. An
+// object element is written one key per field, a map element holds its strings
+// at the depth extraction reads, and a list element is handed over whole,
+// failing the string read.
+func elementValuesUnreachable(s *schema.Schema) bool {
+	switch et := s.Elem.(type) { //nolint:exhaustive
+	case *schema.Resource:
+		return objectFieldsUnreachable(et)
+	case *schema.Schema:
+		// A nested collection element: only a map of strings holds its
+		// strings one level down, where extraction reads.
+		if et.Type == schema.TypeMap {
+			return collectionValuesUnreachable(et.Elem)
+		}
+		return true
+	case schema.ValueType:
+		// A primitive element, or a map, whose state values are strings.
+		return et != schema.TypeString && et != schema.TypeMap
+	default:
+		return true
 	}
-	return t
 }
 
-// objectFieldsUnreachable reports whether a generated object has a field the
-// sensitive extraction cannot write: it hands every field value of the object to
-// the string read, so all fields must be strings.
-func objectFieldsUnreachable(t types.Type) bool {
-	s, ok := t.Underlying().(*types.Struct)
-	if !ok {
-		// A named type that is not an object follows the scalar rule.
-		return !isStringLeaf(t)
+// collectionValuesUnreachable judges a map or a list handed to extraction as a
+// whole: every entry becomes a secret value by itself, so only string entries
+// reach a string. A missing element type is a map of strings: the state values
+// of such a map are strings by contract, and the generator types them so.
+func collectionValuesUnreachable(elem any) bool {
+	if elem == nil {
+		return false
 	}
-	for i := 0; i < s.NumFields(); i++ {
-		if !isStringLeaf(s.Field(i).Type()) {
+	vt, ok := elem.(schema.ValueType)
+	return !ok || vt != schema.TypeString
+}
+
+// objectFieldsUnreachable reports whether a Terraform object has a field that
+// is not a string: extraction hands every field of the object to the string
+// read, sensitive or not, so a nested collection or a non-string scalar fails
+// the read whenever the state holds a value for it.
+func objectFieldsUnreachable(r *schema.Resource) bool {
+	for _, c := range r.Schema {
+		if c.Type != schema.TypeString {
 			return true
 		}
 	}
 	return false
-}
-
-// isStringLeaf reports whether t holds a single string, which is the only value
-// the sensitive extraction writes into a secret key.
-func isStringLeaf(t types.Type) bool {
-	switch t.String() {
-	case "string", "*string":
-		return true
-	default:
-		return false
-	}
 }
 
 // NewReferenceField returns a constructed reference Field object.
