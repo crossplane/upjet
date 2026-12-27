@@ -376,27 +376,59 @@ func hasElementWildcard(tfPath []string) bool {
 // handed, and does not recurse. elementWise says whether it is handed an
 // element or the whole collection.
 func sensitiveStringsUnreachable(t types.Type, elementWise bool) bool {
+	if p, ok := t.(*types.Pointer); ok {
+		// A pointer holds the object itself: the embedded singleton list keeps
+		// the wildcard but is generated as a pointer to the object, and a
+		// SchemaTypeObject is a pointer without a wildcard. Unwrapping does not
+		// consume a level of descent, so elementWise is carried through.
+		return sensitiveStringsUnreachable(p.Elem(), elementWise)
+	}
 	if elementWise {
 		switch c := t.(type) {
 		case *types.Map:
-			t = c.Elem()
+			return sensitiveStringsUnreachable(c.Elem(), false)
 		case *types.Slice:
-			t = c.Elem()
+			return sensitiveStringsUnreachable(c.Elem(), false)
 		}
 	}
-	switch c := t.(type) {
-	case *types.Map:
-		return !isStringLeaf(c.Elem())
-	case *types.Slice:
-		return !isStringLeaf(c.Elem())
+	switch t.(type) {
+	case *types.Map, *types.Slice:
+		// Reached as a whole, so extraction reads its values directly.
+		return !isStringLeaf(collectionElem(t))
 	case *types.Named, *types.Struct:
-		// A generated object: the extraction reads its fields, and whether all of
-		// those are strings is not a question this guard answers. List-of-object
-		// observations have always been generated on that basis.
-		return false
+		// A generated object: extraction writes one secret key per field of it.
+		return objectFieldsUnreachable(t)
 	default:
 		return !isStringLeaf(t)
 	}
+}
+
+// collectionElem returns the element type of a map or slice.
+func collectionElem(t types.Type) types.Type {
+	switch c := t.(type) {
+	case *types.Map:
+		return c.Elem()
+	case *types.Slice:
+		return c.Elem()
+	}
+	return t
+}
+
+// objectFieldsUnreachable reports whether a generated object has a field the
+// sensitive extraction cannot write: it hands every field value of the object to
+// the string read, so all fields must be strings.
+func objectFieldsUnreachable(t types.Type) bool {
+	s, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		// A named type that is not an object follows the scalar rule.
+		return !isStringLeaf(t)
+	}
+	for i := 0; i < s.NumFields(); i++ {
+		if !isStringLeaf(s.Field(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 // isStringLeaf reports whether t holds a single string, which is the only value

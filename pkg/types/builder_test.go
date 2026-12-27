@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
+	conversiontfjson "github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 )
 
 func TestBuilder_generateTypeName(t *testing.T) {
@@ -558,6 +559,97 @@ func TestBuild(t *testing.T) {
 			},
 			want: want{
 				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "*bool", "Methods"), `cannot build the Types for resource "test_resource"`),
+			},
+		},
+		// The embedded singleton list keeps the wildcard but generates a pointer
+		// to the object, so extraction is handed one object at a time.
+		"Valid_Sensitive_Observation_Embedded_Singleton": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					SchemaElementOptions: config.SchemaElementOptions{
+						"methods": {EmbeddedObject: true},
+					},
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"token": {
+											Type:      schema.TypeString,
+											Computed:  true,
+											Sensitive: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// A SchemaTypeObject generates a pointer to the object with no wildcard,
+		// so extraction is handed the whole object and reads its fields.
+		"Valid_Sensitive_Observation_TypeObject": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      conversiontfjson.SchemaTypeObject,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"token": {
+											Type:      schema.TypeString,
+											Computed:  true,
+											Sensitive: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{forProvider: "type example.Parameters struct{}", atProvider: "type example.Observation struct{}"},
+		},
+		// Extraction writes one secret key per field of the object it is handed,
+		// so an object field that is not a string cannot be extracted.
+		"Invalid_Sensitive_Observation_Object_with_Bool_Field": {
+			args: args{
+				crdScope: CRDScopeCluster,
+				cfg: &config.Resource{
+					Name: "test_resource",
+					TerraformResource: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"methods": {
+								Type:      schema.TypeList,
+								Computed:  true,
+								Sensitive: true,
+								Elem: &schema.Resource{
+									Schema: map[string]*schema.Schema{
+										"enabled": {
+											Type:     schema.TypeBool,
+											Computed: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: want{
+				err: errors.Wrapf(fmt.Errorf(`got type %q for field %q, only types "string", "*string", []string, []*string, "map[string]string" and "map[string]*string" supported as sensitive`, "[]example.MethodsObservation", "Methods"), `cannot build the Types for resource "test_resource"`),
 			},
 		},
 		"References": {

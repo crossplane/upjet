@@ -2386,6 +2386,18 @@ func TestGetSensitiveAttributesDepth(t *testing.T) {
 			path: "pairs",
 			err:  errors.Errorf(errFmtCannotGetStringForFieldPath, "pairs"),
 		},
+		// A whole object handed in, the SchemaTypeObject shape: its fields
+		// become one key each, which is why every field must be a string.
+		"WholeObjectWithoutWildcard": {
+			args: map[string]any{
+				"bundle": map[string]any{"token": "a", "kid": "1"},
+			},
+			path: "bundle",
+			want: map[string][]byte{
+				prefixAttribute + "bundle.token": []byte("a"),
+				prefixAttribute + "bundle.kid":   []byte("1"),
+			},
+		},
 		// A map of objects is reached through a wildcard, so the extraction sees
 		// one object at a time and writes one key per field of it.
 		"MapOfObjectsWithWildcard": {
