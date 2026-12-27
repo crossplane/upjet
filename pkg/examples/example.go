@@ -318,7 +318,8 @@ func transformFields(r *config.Resource, params map[string]any, omittedFields []
 			if !localSecretRefs {
 				ref["namespace"] = namespace
 			}
-			params[fn.LowerCamelComputed+"SecretRef"] = getRefField(v, ref)
+			// Same conversion as the JSON tag of the generated field.
+			params[name.NewFromCamel(fn.Camel+"SecretRef").LowerCamelComputed] = getRefField(v, ref)
 		case r.References[fieldPath] != config.Reference{}:
 			switch v.(type) {
 			case []any:
