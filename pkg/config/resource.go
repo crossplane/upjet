@@ -1240,18 +1240,33 @@ func (r *Resource) AddSingletonListConversion(tfPath, crdPath string) {
 func (r *Resource) RemoveSingletonListConversion(tfPath string) bool {
 	nPath := strings.ReplaceAll(tfPath, "[*]", "")
 	nPath = strings.ReplaceAll(nPath, "[0]", "")
+	p, ok := r.listConversionKey(tfPath, nPath)
+	if !ok {
+		return false
+	}
+	delete(r.listConversionPaths, p)
+	if r.SchemaElementOptions[nPath] != nil {
+		r.SchemaElementOptions[nPath].EmbeddedObject = false
+	}
+	return true
+}
+
+// listConversionKey returns the registered key for tfPath, whose
+// normalized form is nPath. Paths from TFListConversionPaths are keys,
+// so it looks up tfPath first. Scanning all keys for each of them made
+// removing every path of a resource quadratic.
+func (r *Resource) listConversionKey(tfPath, nPath string) (string, bool) {
+	if _, ok := r.listConversionPaths[tfPath]; ok {
+		return tfPath, true
+	}
 	for p := range r.listConversionPaths {
 		n := strings.ReplaceAll(p, "[*]", "")
 		n = strings.ReplaceAll(n, "[0]", "")
 		if n == nPath {
-			delete(r.listConversionPaths, p)
-			if r.SchemaElementOptions[n] != nil {
-				r.SchemaElementOptions[n].EmbeddedObject = false
-			}
-			return true
+			return p, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // OverrideScalarFieldType allows to manually override the type for the
