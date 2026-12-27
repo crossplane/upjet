@@ -32,6 +32,18 @@ const (
 
 var parentheses = regexp.MustCompile(`\(([^)]+)\)`)
 
+// deprecatedPrefix replaces the "Deprecated" of a removed type marker, which is
+// not in the schema description.
+const deprecatedPrefix = "Deprecated. "
+
+// typeMarker matches the leading type that tfplugindocs writes, e.g. "(Set of String)".
+var typeMarker = regexp.MustCompile(`^\((String|Number|Boolean|Dynamic|Object|Tuple|((List|Set|Map) of )+(String|Number|Boolean|Dynamic|Object|Tuple)|(Attributes|Block)( (List|Set|Map))?)` +
+	`(, (Sensitive|Deprecated|Optional|Required|Read-only|Write-only|(Min|Max): \d+))*\)`)
+
+// separator matches a handwritten leading type, with an optional default value,
+// or a colon that a dash separates from the text, e.g. "(string: <required>) - ".
+var separator = regexp.MustCompile(`^(\((\[\]|map\[string\]|(list|set|map) of )?(strings?|bool|boolean|int|integer|number|float|list|set|maps?|block)(:\s*("(\\.|[^"\\])*"|[^\s)]+))?\)|:)\s*-\s+`)
+
 // Field represents a field that is built from the Terraform schema.
 // It contains the go field related information such as tags, field type, comment.
 type Field struct {
@@ -136,7 +148,12 @@ func NewField(g *Builder, cfg *config.Resource, r *resource, sch *schema.Schema,
 
 	var commentText string
 	docString := getDocString(cfg, f, tfPath)
-	if len(docString) > 0 {
+	switch text, deprecated := strings.CutPrefix(docString, deprecatedPrefix); {
+	case sameText(docString, f.Schema.Description):
+		// The schema description already says it all
+	case deprecated && sameText(text, f.Schema.Description):
+		commentText = deprecatedPrefix
+	case len(docString) > 0:
 		commentText = docString + "\n"
 	}
 	commentText += f.Schema.Description
@@ -465,9 +482,14 @@ func (f *Field) isInit() bool {
 }
 
 func getDescription(s string) string {
-	// Remove dash
-	s = strings.TrimSpace(s)[strings.Index(s, "-")+1:]
+	// Remove the link that tfplugindocs adds for nested blocks and attributes
+	s = strings.TrimSuffix(strings.TrimSpace(s), "(see below for nested schema)")
+	// Remove the leading dash and type marker
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "-"))
+	marker := typeMarker.FindString(s)
+	s = strings.TrimSpace(s[len(marker):])
 
+	s = separator.ReplaceAllString(s, "")
 	// Remove 'Reqiured' || 'Optional' information
 	matches := parentheses.FindAllString(s, -1)
 	for _, m := range matches {
@@ -475,5 +497,17 @@ func getDescription(s string) string {
 			s = strings.ReplaceAll(s, m, "")
 		}
 	}
-	return strings.TrimSpace(s)
+	// A dash may also separate the removed marker from the text
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "- "))
+	if strings.Contains(marker, "Deprecated") && !strings.HasPrefix(strings.ToLower(s), "deprecated") {
+		s = strings.TrimSpace(deprecatedPrefix + s)
+	}
+	return s
+}
+
+// sameText reports whether two descriptions differ only in backticks or white
+// space, which is how tfplugindocs copies the schema description.
+func sameText(a, b string) bool {
+	clean := func(s string) string { return strings.Join(strings.Fields(strings.ReplaceAll(s, "`", "")), " ") }
+	return clean(a) == clean(b)
 }
