@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/crossplane/crossplane-runtime/v2/pkg/meta"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
@@ -19,7 +20,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -2100,6 +2105,186 @@ func TestTFValueToGoValueNumber(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want.value, got); diff != "" {
 				t.Errorf("\n%s\ntfValueToGoValue(...): -want, +got:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}
+
+// schemaDefaultsResource mimics an attribute an upstream provider added in a
+// later version: optional, computed, with a default and RequiresReplace. Its
+// Read carries the prior state forward, as the framework does when the
+// provider does not read the attribute back from the API.
+func schemaDefaultsResource() *mockTPFResource {
+	return &mockTPFResource{
+		MetadataMethod: func(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
+			resp.TypeName = "test_resource"
+		},
+		SchemaMethod: func(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+			resp.Schema = rschema.Schema{
+				Attributes: map[string]rschema.Attribute{
+					"id": rschema.StringAttribute{
+						Computed:      true,
+						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+					},
+					"name": rschema.StringAttribute{
+						Required:      true,
+						PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+					},
+					"grant_option": rschema.BoolAttribute{
+						Optional:      true,
+						Computed:      true,
+						PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+					},
+					"current_grants": rschema.BoolAttribute{
+						Optional:      true,
+						Computed:      true,
+						Default:       booldefault.StaticBool(false),
+						PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+					},
+				},
+			}
+		},
+	}
+}
+
+// TestTPFObserveSchemaDefaults covers a resource observed by a provider version that added
+// an attribute with a default: the prior state reconstructed from the MR does not have it,
+// while the plan carries the default.
+// The real framework server plans the change, so a null-versus-default difference would also mark
+// the other computed attributes unknown.
+func TestTPFObserveSchemaDefaults(t *testing.T) {
+	cases := map[string]struct {
+		reason          string
+		params          map[string]any
+		observation     map[string]any
+		wantUpToDate    bool
+		wantReplacement bool
+	}{
+		"DefaultMissingFromObservation": {
+			reason:       "An attribute missing from the observation is taken as its default, so the plan has no diff and no replacement.",
+			params:       map[string]any{"name": "example"},
+			observation:  map[string]any{"id": "example-id", "name": "example", "grant_option": false},
+			wantUpToDate: true,
+		},
+		"ObservedValueDiffersFromDefault": {
+			reason:          "An observed value is kept, so going back to the default still requires replacement.",
+			params:          map[string]any{"name": "example"},
+			observation:     map[string]any{"id": "example-id", "name": "example", "grant_option": false, "current_grants": true},
+			wantReplacement: true,
+		},
+		"ConfiguredValueDiffersFromDefault": {
+			reason:          "A configured value other than the default still requires replacement.",
+			params:          map[string]any{"name": "example", "current_grants": true},
+			observation:     map[string]any{"id": "example-id", "name": "example", "grant_option": false},
+			wantReplacement: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := schemaDefaultsResource()
+			cfg := newBaseUpjetConfig()
+			cfg.Name = "test_resource"
+			cfg.TerraformPluginFrameworkResource = r
+			setupFn := func(_ context.Context, _ client.Client, _ xpresource.Managed) (terraform.Setup, error) {
+				return terraform.Setup{FrameworkProvider: &mockTPFProvider{
+					ResourcesMethod: func(context.Context) []func() resource.Resource {
+						return []func() resource.Resource{func() resource.Resource { return r }}
+					},
+				}}, nil
+			}
+			obj := fake.Terraformed{
+				Parameterizable: fake.Parameterizable{Parameters: tc.params},
+				Observable:      fake.Observable{Observation: tc.observation},
+			}
+			meta.SetExternalName(&obj, "example-id")
+
+			c := NewTerraformPluginFrameworkConnector(nil, setupFn, cfg, NewOperationStore(logTest), WithTerraformPluginFrameworkLogger(logTest))
+			ec, err := c.Connect(context.TODO(), &obj)
+			if err != nil {
+				t.Fatalf("%s\nConnect(...): unexpected error: %v", tc.reason, err)
+			}
+			obs, err := ec.Observe(context.TODO(), &obj)
+			if err != nil {
+				t.Fatalf("%s\nObserve(...): unexpected error: %v", tc.reason, err)
+			}
+			if diff := cmp.Diff(tc.wantUpToDate, obs.ResourceUpToDate); diff != "" {
+				t.Errorf("%s\nObserve(...) ResourceUpToDate: -want, +got:\n%s", tc.reason, diff)
+			}
+			replace, msg := ec.(*terraformPluginFrameworkExternalClient).planRequiresReplace()
+			if diff := cmp.Diff(tc.wantReplacement, replace); diff != "" {
+				t.Errorf("%s\nplanRequiresReplace(): %q: -want, +got:\n%s", tc.reason, msg, diff)
+			}
+		})
+	}
+}
+
+func TestNullAttributesAsDefaults(t *testing.T) {
+	withDefault := rschema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("d")}
+	sch := rschema.Schema{
+		Attributes: map[string]rschema.Attribute{
+			"s":          withDefault,
+			"no_default": rschema.StringAttribute{Optional: true},
+			"n":          rschema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(7)},
+			"obj": rschema.SingleNestedAttribute{
+				Optional:   true,
+				Attributes: map[string]rschema.Attribute{"s": withDefault},
+			},
+			"nested_set": rschema.SetNestedAttribute{
+				Optional: true,
+				NestedObject: rschema.NestedAttributeObject{
+					Attributes: map[string]rschema.Attribute{"s": withDefault},
+				},
+			},
+		},
+		Blocks: map[string]rschema.Block{
+			"block": rschema.SingleNestedBlock{
+				Attributes: map[string]rschema.Attribute{"s": withDefault},
+			},
+		},
+	}
+	typ := sch.Type().TerraformType(context.TODO())
+	value := func(m map[string]any) tftypes.Value {
+		v, err := tfValueFromMap(m, typ)
+		if err != nil {
+			t.Fatalf("cannot build value: %v", err)
+		}
+		return v
+	}
+
+	cases := map[string]struct {
+		reason string
+		in     tftypes.Value
+		want   tftypes.Value
+	}{
+		"NullAttributesBecomeDefaultsAtEveryDepth": {
+			reason: "Null attributes with a default are set to it at the top level, inside a nested attribute, inside set elements and inside blocks; attributes without a default stay null.",
+			in: value(map[string]any{
+				"obj":        map[string]any{},
+				"nested_set": []any{map[string]any{}},
+				"block":      map[string]any{},
+			}),
+			want: value(map[string]any{
+				"s":          "d",
+				"n":          7,
+				"obj":        map[string]any{"s": "d"},
+				"nested_set": []any{map[string]any{"s": "d"}},
+				"block":      map[string]any{"s": "d"},
+			}),
+		},
+		"KnownValuesAreKept": {
+			reason: "A value other than null is never replaced by the default.",
+			in:     value(map[string]any{"s": "x", "n": 1, "no_default": "y"}),
+			want:   value(map[string]any{"s": "x", "n": 1, "no_default": "y"}),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := nullAttributesAsDefaults(context.TODO(), sch, tc.in)
+			if err != nil {
+				t.Fatalf("%s\nnullAttributesAsDefaults(...): unexpected error: %v", tc.reason, err)
+			}
+			if !got.Equal(tc.want) {
+				t.Errorf("%s\nnullAttributesAsDefaults(...):\nwant: %s\ngot:  %s", tc.reason, tc.want, got)
 			}
 		})
 	}

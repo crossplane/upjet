@@ -19,10 +19,13 @@ import (
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/defaults"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/pkg/errors"
@@ -304,11 +307,19 @@ func (c *TerraformPluginFrameworkConnector) ReconstructFrameworkTerraformState(c
 			tfState = copyParameters(tfState, params)
 		}
 
-		tfStateDynamicValue, err := protov6DynamicValueFromMap(tfState, resourceTfValueType)
+		tfStateValue, err := tfValueFromMap(tfState, resourceTfValueType)
+		if err != nil {
+			return terraform.Setup{}, nil, rschema.Schema{}, tftypes.Value{}, errors.Wrap(err, "cannot construct TF value for TF state")
+		}
+		tfStateValue, err = nullAttributesAsDefaults(ctx, resourceSchema, tfStateValue)
+		if err != nil {
+			return terraform.Setup{}, nil, rschema.Schema{}, tftypes.Value{}, errors.Wrap(err, "cannot set schema defaults in TF state")
+		}
+		tfStateDynamicValue, err := tfprotov6.NewDynamicValue(resourceTfValueType, tfStateValue)
 		if err != nil {
 			return terraform.Setup{}, nil, rschema.Schema{}, tftypes.Value{}, errors.Wrap(err, "cannot construct dynamic value for TF state")
 		}
-		opTracker.SetReconstructedFrameworkTFState(tfStateDynamicValue)
+		opTracker.SetReconstructedFrameworkTFState(&tfStateDynamicValue)
 	}
 
 	return ts, params, resourceSchema, resourceConfigTFValue, nil
@@ -651,6 +662,113 @@ func nullCollectionsAsEmptyInPath(p *tftypes.AttributePath) (*tftypes.AttributeP
 		steps[i] = tftypes.ElementKeyValue(v)
 	}
 	return tftypes.NewAttributePathWithSteps(steps), nil
+}
+
+// nullAttributesAsDefaults returns a copy of the reconstructed prior state v,
+// with every null attribute that has a schema default set to that default, at any depth.
+// It stands in for the provider's state upgraders, which upjet doesn't run:
+// without it, an attribute added upstream after the MR was observed is planned as a change,
+// and may force a replacement.
+func nullAttributesAsDefaults(ctx context.Context, sch rschema.Schema, v tftypes.Value) (tftypes.Value, error) {
+	return tftypes.Transform(v, func(p *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		if len(p.Steps()) == 0 || !v.IsNull() {
+			return v, nil
+		}
+		a, err := sch.AttributeAtTerraformPath(ctx, p)
+		if err != nil {
+			// blocks and the elements of collections have no default of their own
+			return v, nil //nolint:nilerr // see above
+		}
+		d, ok, err := attributeDefault(ctx, a)
+		if err != nil || !ok || !d.Type().Equal(v.Type()) {
+			return v, err
+		}
+		return d, nil
+	})
+}
+
+// attributeDefault returns the default value of attribute a, and false if it has none.
+// It calls the default with an empty path,
+// because the framework doesn't export its conversion from a tftypes.AttributePath.
+func attributeDefault(ctx context.Context, a any) (tftypes.Value, bool, error) { //nolint:gocyclo // one case per attribute type
+	var val attr.Value
+	var diags diag.Diagnostics
+	switch a := a.(type) {
+	case interface{ BoolDefaultValue() defaults.Bool }:
+		if d := a.BoolDefaultValue(); d != nil {
+			resp := &defaults.BoolResponse{}
+			d.DefaultBool(ctx, defaults.BoolRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ StringDefaultValue() defaults.String }:
+		if d := a.StringDefaultValue(); d != nil {
+			resp := &defaults.StringResponse{}
+			d.DefaultString(ctx, defaults.StringRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ Int32DefaultValue() defaults.Int32 }:
+		if d := a.Int32DefaultValue(); d != nil {
+			resp := &defaults.Int32Response{}
+			d.DefaultInt32(ctx, defaults.Int32Request{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ Int64DefaultValue() defaults.Int64 }:
+		if d := a.Int64DefaultValue(); d != nil {
+			resp := &defaults.Int64Response{}
+			d.DefaultInt64(ctx, defaults.Int64Request{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ Float32DefaultValue() defaults.Float32 }:
+		if d := a.Float32DefaultValue(); d != nil {
+			resp := &defaults.Float32Response{}
+			d.DefaultFloat32(ctx, defaults.Float32Request{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ Float64DefaultValue() defaults.Float64 }:
+		if d := a.Float64DefaultValue(); d != nil {
+			resp := &defaults.Float64Response{}
+			d.DefaultFloat64(ctx, defaults.Float64Request{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ NumberDefaultValue() defaults.Number }:
+		if d := a.NumberDefaultValue(); d != nil {
+			resp := &defaults.NumberResponse{}
+			d.DefaultNumber(ctx, defaults.NumberRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ ListDefaultValue() defaults.List }:
+		if d := a.ListDefaultValue(); d != nil {
+			resp := &defaults.ListResponse{}
+			d.DefaultList(ctx, defaults.ListRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ SetDefaultValue() defaults.Set }:
+		if d := a.SetDefaultValue(); d != nil {
+			resp := &defaults.SetResponse{}
+			d.DefaultSet(ctx, defaults.SetRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ MapDefaultValue() defaults.Map }:
+		if d := a.MapDefaultValue(); d != nil {
+			resp := &defaults.MapResponse{}
+			d.DefaultMap(ctx, defaults.MapRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	case interface{ ObjectDefaultValue() defaults.Object }:
+		if d := a.ObjectDefaultValue(); d != nil {
+			resp := &defaults.ObjectResponse{}
+			d.DefaultObject(ctx, defaults.ObjectRequest{}, resp)
+			val, diags = resp.PlanValue, resp.Diagnostics
+		}
+	}
+	if diags.HasError() {
+		return tftypes.Value{}, false, tferrors.FrameworkDiagnosticsError("cannot get the default value", diags)
+	}
+	if val == nil || val.IsNull() || val.IsUnknown() {
+		return tftypes.Value{}, false, nil
+	}
+	tv, err := val.ToTerraformValue(ctx)
+	return tv, err == nil, errors.Wrap(err, "cannot convert the default value")
 }
 
 // recoverExternalName tries to extract the externalname from the current TF state
