@@ -77,6 +77,7 @@ type Field struct {
 // - second, looking up the terminal name in the same dictionary
 // - and third, tries to match hierarchical name with
 // the longest suffix matching
+// The last two are only tried for fields without a schema description.
 func getDocString(cfg *config.Resource, f *Field, tfPath []string) string { //nolint:gocyclo
 	hName := f.Name.Snake
 	if len(tfPath) > 0 {
@@ -87,6 +88,10 @@ func getDocString(cfg *config.Resource, f *Field, tfPath []string) string { //no
 		// 1st, look up the hierarchical name
 		if s, ok := cfg.MetaResource.ArgumentDocs[hName]; ok {
 			return getDescription(s)
+		}
+		// The matches below may belong to another field with the same name
+		if f.Schema.Description != "" {
+			return ""
 		}
 		lm := 0
 		match := ""
@@ -146,17 +151,16 @@ func NewField(g *Builder, cfg *config.Resource, r *resource, sch *schema.Schema,
 		}
 	}
 
-	var commentText string
+	// Scraped docs may be cut or belong to something else, so they are only
+	// used when the schema has no description.
+	commentText := f.Schema.Description
 	docString := getDocString(cfg, f, tfPath)
-	switch text, deprecated := strings.CutPrefix(docString, deprecatedPrefix); {
-	case sameText(docString, f.Schema.Description):
-		// The schema description already says it all
-	case deprecated && sameText(text, f.Schema.Description):
-		commentText = deprecatedPrefix
-	case len(docString) > 0:
-		commentText = docString + "\n"
+	switch {
+	case commentText == "":
+		commentText = docString
+	case strings.HasPrefix(docString, deprecatedPrefix) && !strings.HasPrefix(strings.ToLower(commentText), "deprecated"):
+		commentText = deprecatedPrefix + commentText
 	}
-	commentText += f.Schema.Description
 	commentText = pkg.FilterDescription(commentText, pkg.TerraformKeyword)
 	comment, err := comments.New(commentText)
 	if err != nil {
@@ -503,11 +507,4 @@ func getDescription(s string) string {
 		s = strings.TrimSpace(deprecatedPrefix + s)
 	}
 	return s
-}
-
-// sameText reports whether two descriptions differ only in backticks or white
-// space, which is how tfplugindocs copies the schema description.
-func sameText(a, b string) bool {
-	clean := func(s string) string { return strings.Join(strings.Fields(strings.ReplaceAll(s, "`", "")), " ") }
-	return clean(a) == clean(b)
 }

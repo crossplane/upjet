@@ -75,7 +75,9 @@ func TestNewFieldDescriptionNotRepeated(t *testing.T) {
 		"DeprecatedDashCopy":      {doc: "(String, Deprecated) - Identifies your project, also known as groupId.", want: 1, deprecated: true},
 		"DeprecatedInDescription": {doc: "(String, Deprecated) Deprecated. Use name.", schemaDoc: "Deprecated. Use name.", want: 1, deprecated: true},
 		"DeprecatedOnlyInText":    {doc: "(String) Deprecated. Use name.", schemaDoc: "Deprecated. Use name.", want: 1, deprecated: true},
-		"DifferentDoc":            {doc: "- (Required) The project that owns the key.", want: 2},
+		"DifferentDoc":            {doc: "- (Required) The project that owns the key.", want: 1},
+		"DifferentDeprecatedDoc":  {doc: "(String, Deprecated) The project that owns the key.", want: 1, deprecated: true},
+		"MultilineSchema":         {doc: "(String) First line.", schemaDoc: "First line.\nSecond line.", want: 2},
 		"CopyWithLineBreaks":      {doc: "(String) Identifies your project,\nalso known as groupId.", want: 1},
 		"CopyOfNestedBlock":       {doc: "(Block List) Identifies your project, also known as groupId. (see below for nested schema)", want: 1},
 	}
@@ -95,6 +97,36 @@ func TestNewFieldDescriptionNotRepeated(t *testing.T) {
 			}
 			if got := strings.HasPrefix(strings.TrimSpace(f.Comment.Text), deprecatedPrefix); got != tc.deprecated {
 				t.Errorf("deprecated: want %t, got %t: %q", tc.deprecated, got, f.Comment.Text)
+			}
+		})
+	}
+}
+
+func TestNewFieldDescriptionSource(t *testing.T) {
+	const glue = "The AWS region of the Glue schema registry."
+	const kinesis = "The AWS region of the Kinesis stream."
+	cases := map[string]struct {
+		docs   map[string]string
+		path   []string
+		schema string
+		want   string
+	}{
+		"OtherFieldWithSameName":   {docs: map[string]string{"region": "(String) " + glue}, path: []string{"kinesis"}, schema: kinesis, want: kinesis},
+		"OtherFieldIsDeprecated":   {docs: map[string]string{"region": "(String, Deprecated) " + glue}, path: []string{"kinesis"}, schema: kinesis, want: kinesis},
+		"ProseTakenAsExactMatch":   {docs: map[string]string{"region": ", size, tags"}, schema: kinesis, want: kinesis},
+		"NoSchemaDescription":      {docs: map[string]string{"kinesis.region": "(String) " + kinesis}, path: []string{"kinesis", "*"}, want: kinesis},
+		"FallbackWithoutSchemaDoc": {docs: map[string]string{"region": "(String) " + glue}, path: []string{"glue"}, want: glue},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Resource{MetaResource: &registry.Resource{ArgumentDocs: tc.docs}}
+			g := NewBuilder(types.NewPackage("example", "example"), CRDScopeCluster)
+			f, err := NewField(g, cfg, &resource{}, &schema.Schema{Type: schema.TypeString, Description: tc.schema}, "region", tc.path, nil, []string{"Key"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(f.Comment.Text); got != tc.want {
+				t.Errorf("want %q, got %q", tc.want, got)
 			}
 		})
 	}
