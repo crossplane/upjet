@@ -22,8 +22,9 @@ import (
 
 const (
 	// AnnotationKeyPrivateRawAttribute is the key that points to private attribute
-	// of the Terraform State. It's non-sensitive and used by provider to store
-	// arbitrary metadata, usually details about schema version.
+	// of the Terraform State. It is used by provider to store arbitrary metadata,
+	// such as details about schema version or state it keeps between calls. It
+	// is stored in plain text, readable by anyone who can read the resource.
 	AnnotationKeyPrivateRawAttribute = "upjet.crossplane.io/provider-meta"
 
 	// AnnotationKeyTestResource is used for marking an MR as test for automated tests

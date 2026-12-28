@@ -62,6 +62,12 @@ type AsyncTracker struct {
 	// provider's identity interceptor populates NewIdentity from state/client
 	// data in the ReadResourceResponse, rehydrating the tracker.
 	fwIdentity *tfprotov6.ResourceIdentityData
+	// TF Plugin Framework provider-defined private state of the resource:
+	// opaque bytes the provider returns from read and apply and expects to
+	// get back on the next calls, as Terraform does. It belongs to fwState
+	// and is reconstructed with it from the
+	// resource.AnnotationKeyPrivateRawAttribute annotation after a restart.
+	fwPrivate []byte
 	// stateMark holds meta-information about the state
 	stateMark stateMark
 	// lifecycle of certain external resources are bound to a parent resource's
@@ -213,6 +219,21 @@ func (a *AsyncTracker) SetFrameworkTFState(state *tfprotov6.DynamicValue) {
 func (a *AsyncTracker) SetReconstructedFrameworkTFState(state *tfprotov6.DynamicValue) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.setReconstructedFrameworkTFState(state, a.fwPrivate)
+}
+
+// SetReconstructedFrameworkTFStateWithPrivate is SetReconstructedFrameworkTFState
+// that also stores the given provider-defined private state along with the
+// reconstructed state, so that both are either kept or replaced together.
+// MUST be used only for Terraform Plugin Framework resources
+func (a *AsyncTracker) SetReconstructedFrameworkTFStateWithPrivate(state *tfprotov6.DynamicValue, private []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.setReconstructedFrameworkTFState(state, private)
+}
+
+// setReconstructedFrameworkTFState must be called with a.mu held.
+func (a *AsyncTracker) setReconstructedFrameworkTFState(state *tfprotov6.DynamicValue, private []byte) {
 	// An async operation may have published state while reconstruction was in
 	// progress. Allow reconstruction of null state, but preserve existing state
 	// if it is non-null or cannot safely be classified as null.
@@ -223,6 +244,7 @@ func (a *AsyncTracker) SetReconstructedFrameworkTFState(state *tfprotov6.Dynamic
 		}
 	}
 	a.fwState = state
+	a.fwPrivate = private
 	a.stateMark = reconstructedState
 }
 
@@ -234,8 +256,27 @@ func (a *AsyncTracker) ResetReconstructedFrameworkTFState() {
 	if a.stateMark == reconstructedState {
 		a.fwState = nil
 		a.fwIdentity = nil
+		a.fwPrivate = nil
 		a.stateMark = defaultState
 	}
+}
+
+// GetFrameworkPrivate returns the stored Terraform Plugin Framework
+// provider-defined private state of the resource.
+// MUST be used only for Terraform Plugin Framework resources.
+func (a *AsyncTracker) GetFrameworkPrivate() []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fwPrivate
+}
+
+// SetFrameworkPrivate stores the given Terraform Plugin Framework
+// provider-defined private state of the resource. nil clears it.
+// MUST be used only for Terraform Plugin Framework resources.
+func (a *AsyncTracker) SetFrameworkPrivate(private []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fwPrivate = private
 }
 
 // GetFrameworkIdentity returns the stored Terraform Plugin Framework resource

@@ -6,10 +6,16 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"math/big"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	xpmeta "github.com/crossplane/crossplane-runtime/v2/pkg/meta"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpresource "github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
@@ -26,9 +32,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/pkg/errors"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/crossplane/upjet/v2/pkg/config"
+	upresource "github.com/crossplane/upjet/v2/pkg/resource"
 	"github.com/crossplane/upjet/v2/pkg/resource/fake"
 	"github.com/crossplane/upjet/v2/pkg/terraform"
 )
@@ -125,6 +137,14 @@ type testConfiguration struct {
 	planPlannedIdentity *tfprotov6.ResourceIdentityData
 	applyNewIdentity    *tfprotov6.ResourceIdentityData
 
+	// Private state fields for response mocking
+	readPrivate        []byte
+	planPlannedPrivate []byte
+	applyPrivate       []byte
+
+	// kube is the client the external client persists the private state with
+	kube client.Client
+
 	// Capture fields for verifying identity in requests
 	capturedReadRequest  **tfprotov6.ReadResourceRequest
 	capturedPlanRequest  **tfprotov6.PlanResourceChangeRequest
@@ -166,6 +186,7 @@ func prepareTPFExternalWithTestConfig(testConfig testConfiguration) *terraformPl
 				return &tfprotov6.ReadResourceResponse{
 					NewState:    currentStateVal,
 					NewIdentity: testConfig.readNewIdentity,
+					Private:     testConfig.readPrivate,
 					Diagnostics: testConfig.readDiags,
 				}, testConfig.readErr
 			},
@@ -176,6 +197,7 @@ func prepareTPFExternalWithTestConfig(testConfig testConfiguration) *terraformPl
 				return &tfprotov6.PlanResourceChangeResponse{
 					PlannedState:    plannedStateVal,
 					PlannedIdentity: testConfig.planPlannedIdentity,
+					PlannedPrivate:  testConfig.planPlannedPrivate,
 					RequiresReplace: testConfig.planRequiresReplace,
 					Diagnostics:     testConfig.planDiags,
 				}, testConfig.planErr
@@ -187,6 +209,7 @@ func prepareTPFExternalWithTestConfig(testConfig testConfiguration) *terraformPl
 				return &tfprotov6.ApplyResourceChangeResponse{
 					NewState:    newStateAfterApplyVal,
 					NewIdentity: testConfig.applyNewIdentity,
+					Private:     testConfig.applyPrivate,
 					Diagnostics: testConfig.applyDiags,
 				}, testConfig.applyErr
 			},
@@ -195,6 +218,7 @@ func prepareTPFExternalWithTestConfig(testConfig testConfiguration) *terraformPl
 		planResponse:               &tfprotov6.PlanResourceChangeResponse{PlannedState: plannedStateVal},
 		resourceSchema:             schemaResp.Schema,
 		resourceValueTerraformType: tfValueType,
+		kube:                       testConfig.kube,
 	}
 }
 
@@ -2103,4 +2127,782 @@ func TestTFValueToGoValueNumber(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTPFPrivateStatePropagation(t *testing.T) {
+	stored := []byte(`{"stored":"MQ=="}`)
+	planned := []byte(`{"planned":"Mg=="}`)
+	returned := []byte(`{"returned":"Mw=="}`)
+	failed := []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityError, Summary: "failure"}}
+	existing := map[string]any{"id": "example-id", "name": "example"}
+	observe := func(n *terraformPluginFrameworkExternalClient, mg xpresource.Managed) error {
+		_, err := n.Observe(context.TODO(), mg)
+		return err
+	}
+	create := func(n *terraformPluginFrameworkExternalClient, mg xpresource.Managed) error {
+		_, err := n.Create(context.TODO(), mg)
+		return err
+	}
+	update := func(n *terraformPluginFrameworkExternalClient, mg xpresource.Managed) error {
+		_, err := n.Update(context.TODO(), mg)
+		return err
+	}
+	deleteFn := func(n *terraformPluginFrameworkExternalClient, mg xpresource.Managed) error {
+		_, err := n.Delete(context.TODO(), mg)
+		return err
+	}
+	type args struct {
+		testConfiguration
+		priorState map[string]any
+		stored     []byte
+		planned    []byte
+		annotation string
+		deleted    bool
+		// patchErr makes saving the annotation fail
+		patchErr error
+		// unknownApplyState makes the apply return a state with an unknown id
+		unknownApplyState bool
+		call              func(*terraformPluginFrameworkExternalClient, xpresource.Managed) error
+	}
+	type want struct {
+		stateID        string
+		readPrivate    []byte
+		planPrivate    []byte
+		applyPrivate   []byte
+		tracker        []byte
+		plannedPrivate []byte
+		annotation     string
+		patches        int
+		err            error
+	}
+	cases := map[string]struct {
+		reason string
+		args
+		want
+	}{
+		"Observe": {
+			reason: "Observe should read and plan with the stored private state, keep what the provider returns and persist it.",
+			args: args{
+				testConfiguration: testConfiguration{
+					currentStateMap:    existing,
+					plannedStateMap:    existing,
+					readPrivate:        returned,
+					planPlannedPrivate: planned,
+				},
+				stored: stored,
+				call:   observe,
+			},
+			want: want{
+				stateID:        "example-id",
+				readPrivate:    stored,
+				planPrivate:    returned,
+				tracker:        returned,
+				plannedPrivate: planned,
+				annotation:     string(returned),
+				patches:        1,
+			},
+		},
+		"ObservePlanFailed": {
+			reason: "Observe should persist the private state the provider returns before it plans, so that a failing plan does not keep it from being saved.",
+			args: args{
+				testConfiguration: testConfiguration{
+					currentStateMap: existing,
+					plannedStateMap: existing,
+					readPrivate:     returned,
+					planErr:         errors.New("plan failed"),
+				},
+				stored: stored,
+				call:   observe,
+			},
+			want: want{
+				stateID:     "example-id",
+				readPrivate: stored,
+				planPrivate: returned,
+				tracker:     returned,
+				annotation:  string(returned),
+				patches:     1,
+				err:         cmpopts.AnyError,
+			},
+		},
+		"ObserveNotFound": {
+			reason: "Observe should clear the private state of an external resource it cannot find, but only record the removal, so that a resource an eventually consistent API does not return yet keeps its private state.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: map[string]any{"name": "example"},
+					readPrivate:     returned,
+				},
+				stored:     stored,
+				annotation: string(stored),
+				call:       observe,
+			},
+			want: want{
+				readPrivate: stored,
+			},
+		},
+		"ObserveDeleted": {
+			reason: "Observe should persist the private state of a resource that is being deleted, so that a restart during the deletion does not lose it.",
+			args: args{
+				testConfiguration: testConfiguration{
+					currentStateMap: existing,
+					plannedStateMap: existing,
+					readPrivate:     returned,
+				},
+				stored:  stored,
+				deleted: true,
+				call:    observe,
+			},
+			want: want{
+				stateID:     "example-id",
+				readPrivate: stored,
+				planPrivate: returned,
+				tracker:     returned,
+				annotation:  string(returned),
+				patches:     1,
+			},
+		},
+		"ObserveDeletedPersistFailed": {
+			reason: "Observe should not fail when it cannot persist the private state of a resource that is being deleted, so that Delete is still called.",
+			args: args{
+				testConfiguration: testConfiguration{
+					currentStateMap: existing,
+					plannedStateMap: existing,
+					readPrivate:     returned,
+				},
+				stored:   stored,
+				deleted:  true,
+				patchErr: errors.New("patch failed"),
+				call:     observe,
+			},
+			want: want{
+				stateID:     "example-id",
+				readPrivate: stored,
+				planPrivate: returned,
+				tracker:     returned,
+				patches:     1,
+			},
+		},
+		"Create": {
+			reason: "Create should apply with the planned private state, keep what the provider returns and record it on the managed resource.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: map[string]any{"name": "example"},
+					newStateMap:     existing,
+					applyPrivate:    returned,
+				},
+				planned: planned,
+				call:    create,
+			},
+			want: want{
+				stateID:        "example-id",
+				applyPrivate:   planned,
+				tracker:        returned,
+				plannedPrivate: planned,
+				annotation:     string(returned),
+			},
+		},
+		"CreateFailed": {
+			reason: "Create should keep the private state the provider returns with a failure, together with the partial state.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: map[string]any{"name": "example"},
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				planned: planned,
+				call:    create,
+			},
+			want: want{
+				applyPrivate:   planned,
+				tracker:        returned,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
+		"Update": {
+			reason: "Update should apply with the planned private state and keep what the provider returns.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					newStateMap:     existing,
+					applyPrivate:    returned,
+				},
+				stored:  stored,
+				planned: planned,
+				call:    update,
+			},
+			want: want{
+				stateID:        "example-id",
+				applyPrivate:   planned,
+				tracker:        returned,
+				plannedPrivate: planned,
+			},
+		},
+		"UpdateFailedWithPartialState": {
+			reason: "Update should keep a partial state the provider returns with a failure together with its private state.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					newStateMap:     map[string]any{"id": "partial-id", "name": "example"},
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				stored:  stored,
+				planned: planned,
+				call:    update,
+			},
+			want: want{
+				stateID:        "partial-id",
+				applyPrivate:   planned,
+				tracker:        returned,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
+		"UpdateFailedWithoutState": {
+			reason: "Update should keep the prior state and private state when the provider returns no state with a failure.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				priorState: existing,
+				stored:     stored,
+				planned:    planned,
+				call:       update,
+			},
+			want: want{
+				stateID:        "example-id",
+				applyPrivate:   planned,
+				tracker:        stored,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
+		"UpdateFailedWithUnknownState": {
+			reason: "Update should keep the prior state and private state when the provider returns a state with unknown values with a failure.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				priorState:        existing,
+				stored:            stored,
+				planned:           planned,
+				unknownApplyState: true,
+				call:              update,
+			},
+			want: want{
+				stateID:        "example-id",
+				applyPrivate:   planned,
+				tracker:        stored,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
+		"Delete": {
+			reason: "Delete should apply with the stored private state, as it is not planned, and clear it once the external resource is gone.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					applyPrivate:    returned,
+				},
+				stored:  stored,
+				planned: planned,
+				call:    deleteFn,
+			},
+			want: want{
+				applyPrivate:   stored,
+				plannedPrivate: planned,
+			},
+		},
+		"DeleteFailedWithPartialState": {
+			reason: "Delete should keep a state the provider returns with a failure together with its private state, so that the retry gets them.",
+			args: args{
+				testConfiguration: testConfiguration{
+					plannedStateMap: existing,
+					newStateMap:     map[string]any{"id": "partial-id", "name": "example"},
+					applyPrivate:    returned,
+					applyDiags:      failed,
+				},
+				priorState: existing,
+				stored:     stored,
+				planned:    planned,
+				call:       deleteFn,
+			},
+			want: want{
+				stateID:        "partial-id",
+				applyPrivate:   stored,
+				tracker:        returned,
+				plannedPrivate: planned,
+				err:            cmpopts.AnyError,
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var readReq *tfprotov6.ReadResourceRequest
+			var planReq *tfprotov6.PlanResourceChangeRequest
+			var applyReq *tfprotov6.ApplyResourceChangeRequest
+			tc.args.r = newMockBaseTPFResource()
+			tc.args.cfg = newBaseUpjetConfig()
+			tc.args.obj = newBaseObject()
+			tc.args.capturedReadRequest = &readReq
+			tc.args.capturedPlanRequest = &planReq
+			tc.args.capturedApplyRequest = &applyReq
+			patches := 0
+			tc.args.kube = &test.MockClient{MockPatch: func(context.Context, client.Object, client.Patch, ...client.PatchOption) error {
+				patches++
+				return tc.args.patchErr
+			}}
+			if tc.args.annotation != "" {
+				tc.args.obj.SetAnnotations(map[string]string{upresource.AnnotationKeyPrivateRawAttribute: tc.args.annotation})
+			}
+			if tc.args.deleted {
+				tc.args.obj.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+			}
+			n := prepareTPFExternalWithTestConfig(tc.args.testConfiguration)
+			if tc.args.unknownApplyState {
+				srv := n.server.(*mockTPFProviderServer)
+				apply := srv.ApplyResourceChangeFn
+				srv.ApplyResourceChangeFn = func(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+					resp, err := apply(ctx, req)
+					resp.NewState = unknownIDState(t, n.resourceValueTerraformType)
+					return resp, err
+				}
+			}
+			if tc.args.priorState != nil {
+				prior, err := protov6DynamicValueFromMap(tc.args.priorState, n.resourceValueTerraformType)
+				if err != nil {
+					t.Fatalf("cannot build the prior state: %v", err)
+				}
+				n.opTracker.SetFrameworkTFState(prior)
+			}
+			n.opTracker.SetFrameworkPrivate(tc.args.stored)
+			n.plannedPrivate = tc.args.planned
+
+			err := tc.args.call(n, &tc.args.obj)
+			if diff := cmp.Diff(tc.want.err, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("\n%s\n-want error, +got error:\n%s", tc.reason, diff)
+			}
+			got := want{
+				tracker:        n.opTracker.GetFrameworkPrivate(),
+				plannedPrivate: n.plannedPrivate,
+				annotation:     tc.args.obj.GetAnnotations()[upresource.AnnotationKeyPrivateRawAttribute],
+				patches:        patches,
+			}
+			got.stateID = trackedStateID(t, n)
+			if readReq != nil {
+				got.readPrivate = readReq.Private
+			}
+			if planReq != nil {
+				got.planPrivate = planReq.PriorPrivate
+			}
+			if applyReq != nil {
+				got.applyPrivate = applyReq.PlannedPrivate
+			}
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(want{}), cmpopts.IgnoreFields(want{}, "err"), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("\n%s\n-want private state, +got private state:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}
+
+func TestTPFPersistPrivate(t *testing.T) {
+	key := upresource.AnnotationKeyPrivateRawAttribute
+	private := []byte(`{"token":"MQ=="}`)
+	tooLarge := []byte(strings.Repeat("p", apivalidation.TotalAnnotationSizeLimitB))
+	errConflict := kerrors.NewConflict(schema.GroupResource{}, "example", errors.New("changed"))
+	type args struct {
+		annotations     map[string]string
+		private         []byte
+		observationMode ObservationMode
+		patchErr        error
+	}
+	type want struct {
+		patch           map[string]any
+		annotations     map[string]string
+		resourceVersion string
+		err             error
+	}
+	cases := map[string]struct {
+		reason string
+		args
+		want
+	}{
+		"Unchanged": {
+			reason: "An unchanged private state should not be written.",
+			args: args{
+				annotations: map[string]string{key: string(private)},
+				private:     private,
+			},
+			want: want{
+				annotations:     map[string]string{key: string(private)},
+				resourceVersion: "1",
+			},
+		},
+		"UnchangedEmpty": {
+			reason: "An empty private state should not be written for a managed resource without one.",
+			args: args{
+				annotations: map[string]string{xpmeta.AnnotationKeyExternalName: "example-id"},
+			},
+			want: want{
+				annotations:     map[string]string{xpmeta.AnnotationKeyExternalName: "example-id"},
+				resourceVersion: "1",
+			},
+		},
+		"Set": {
+			reason: "A new private state should be patched into its annotation only, under an optimistic lock.",
+			args: args{
+				annotations: map[string]string{xpmeta.AnnotationKeyExternalName: "example-id"},
+				private:     private,
+			},
+			want: want{
+				patch:           map[string]any{"annotations": map[string]any{key: string(private)}, "resourceVersion": "1"},
+				annotations:     map[string]string{xpmeta.AnnotationKeyExternalName: "example-id", key: string(private)},
+				resourceVersion: "2",
+			},
+		},
+		"Remove": {
+			reason: "The annotation should be removed when the private state is cleared.",
+			args: args{
+				annotations: map[string]string{xpmeta.AnnotationKeyExternalName: "example-id", key: string(private)},
+			},
+			want: want{
+				patch:           map[string]any{"annotations": map[string]any{key: nil}, "resourceVersion": "1"},
+				annotations:     map[string]string{xpmeta.AnnotationKeyExternalName: "example-id"},
+				resourceVersion: "2",
+			},
+		},
+		"LocalState": {
+			reason: "Nothing should be written when observing the local state.",
+			args: args{
+				private:         private,
+				observationMode: UseLocalState,
+			},
+			want: want{
+				resourceVersion: "1",
+			},
+		},
+		"ResourceGone": {
+			reason: "A managed resource that is gone should not be an error.",
+			args: args{
+				private:  private,
+				patchErr: kerrors.NewNotFound(schema.GroupResource{}, "example"),
+			},
+			want: want{
+				patch:           map[string]any{"annotations": map[string]any{key: string(private)}, "resourceVersion": "1"},
+				resourceVersion: "1",
+			},
+		},
+		"PatchFailed": {
+			reason: "A failed patch should be returned and leave the managed resource unchanged.",
+			args: args{
+				private:  private,
+				patchErr: errConflict,
+			},
+			want: want{
+				patch:           map[string]any{"annotations": map[string]any{key: string(private)}, "resourceVersion": "1"},
+				resourceVersion: "1",
+				err:             errors.Wrap(errConflict, "cannot persist the Terraform private state on the managed resource"),
+			},
+		},
+		"TooLarge": {
+			reason: "A private state that does not fit into the annotations should be a clear error.",
+			args: args{
+				private: tooLarge,
+			},
+			want: want{
+				resourceVersion: "1",
+				err:             errors.Wrapf(apivalidation.ValidateAnnotationsSize(map[string]string{key: string(tooLarge)}), "cannot store the Terraform private state of %d bytes in the %q annotation", len(tooLarge), key),
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var patch map[string]any
+			n := prepareTPFExternalWithTestConfig(testConfiguration{
+				r:   newMockBaseTPFResource(),
+				cfg: newBaseUpjetConfig(),
+				kube: &test.MockClient{MockPatch: func(_ context.Context, obj client.Object, p client.Patch, _ ...client.PatchOption) error {
+					patch = patchedMetadata(t, p, obj)
+					obj.SetResourceVersion("2")
+					return tc.args.patchErr
+				}},
+			})
+			n.observationMode = tc.args.observationMode
+			n.opTracker.SetFrameworkPrivate(tc.args.private)
+			obj := newBaseObject()
+			obj.SetAnnotations(tc.args.annotations)
+			obj.SetResourceVersion("1")
+
+			err := n.persistPrivate(context.TODO(), &obj)
+			if diff := cmp.Diff(tc.want.err, err, test.EquateErrors()); diff != "" {
+				t.Errorf("\n%s\npersistPrivate(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.patch, patch); diff != "" {
+				t.Errorf("\n%s\npersistPrivate(...): -want patch, +got patch:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.annotations, obj.GetAnnotations(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("\n%s\npersistPrivate(...): -want annotations, +got annotations:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.resourceVersion, obj.GetResourceVersion()); diff != "" {
+				t.Errorf("\n%s\npersistPrivate(...): -want resource version, +got resource version:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}
+
+func TestTPFPrivateStateRestart(t *testing.T) {
+	type want struct {
+		patchesAfterCreate int
+	}
+	cases := map[string]struct {
+		reason string
+		async  bool
+		want
+	}{
+		"Sync": {
+			reason: "Create should record the private state with the external name, and after a restart, read, plan and delete should get it from the annotation without any write.",
+		},
+		"Async": {
+			reason: "The first Observe after an async create should persist the private state, and after a restart, read, plan and delete should get it from the annotation without any write.",
+			async:  true,
+			want: want{
+				patchesAfterCreate: 1,
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := newPrivateStateCheckingServer(t)
+			var mu sync.Mutex
+			patches := 0
+			kube := &test.MockClient{MockPatch: func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				mu.Lock()
+				defer mu.Unlock()
+				patches++
+				obj.SetResourceVersion(strconv.Itoa(patches + 1))
+				return nil
+			}}
+			getPatches := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return patches
+			}
+			obj := newBaseObject()
+			obj.SetName("example")
+			obj.SetUID(ktypes.UID("private-state-restart-" + name))
+			obj.SetResourceVersion("1")
+			cfg := newBaseUpjetConfig()
+			ots := NewOperationStore(logTest)
+
+			n := connectTPFWithServer(t, kube, ots, cfg, &obj, srv)
+			if _, err := n.Observe(context.TODO(), &obj); err != nil {
+				t.Fatalf("\n%s\nObserve(...) before create: %v", tc.reason, err)
+			}
+			if tc.async {
+				created := make(chan error, 1)
+				a := &terraformPluginFrameworkAsyncExternalClient{
+					terraformPluginFrameworkExternalClient: n,
+					callback: CallbackFns{CreateFn: func(ktypes.NamespacedName) terraform.CallbackFn {
+						return func(err error, _ context.Context) error {
+							created <- err
+							return nil
+						}
+					}},
+				}
+				if _, err := a.Create(context.TODO(), &obj); err != nil {
+					t.Fatalf("\n%s\nCreate(...): %v", tc.reason, err)
+				}
+				select {
+				case err := <-created:
+					if err != nil {
+						t.Fatalf("\n%s\nasync Create(...): %v", tc.reason, err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("\n%s\nasync Create(...) did not finish", tc.reason)
+				}
+			} else if _, err := n.Create(context.TODO(), &obj); err != nil {
+				t.Fatalf("\n%s\nCreate(...): %v", tc.reason, err)
+			}
+			n = connectTPFWithServer(t, kube, ots, cfg, &obj, srv)
+			if _, err := n.Observe(context.TODO(), &obj); err != nil {
+				t.Fatalf("\n%s\nObserve(...) after create: %v", tc.reason, err)
+			}
+			if diff := cmp.Diff(tc.want.patchesAfterCreate, getPatches()); diff != "" {
+				t.Errorf("\n%s\nObserve(...) after create: -want patches, +got patches:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(privateStateToken, obj.GetAnnotations()[upresource.AnnotationKeyPrivateRawAttribute]); diff != "" {
+				t.Errorf("\n%s\n-want annotation, +got annotation:\n%s", tc.reason, diff)
+			}
+
+			// A restart loses the operation tracker store.
+			n = connectTPFWithServer(t, kube, NewOperationStore(logTest), cfg, &obj, srv)
+			obs, err := n.Observe(context.TODO(), &obj)
+			if err != nil {
+				t.Fatalf("\n%s\nObserve(...) after restart: %v", tc.reason, err)
+			}
+			if diff := cmp.Diff(managed.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, obs, cmpopts.IgnoreFields(managed.ExternalObservation{}, "ResourceLateInitialized")); diff != "" {
+				t.Errorf("\n%s\nObserve(...) after restart: -want, +got:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.patchesAfterCreate, getPatches()); diff != "" {
+				t.Errorf("\n%s\nObserve(...) without a change: -want patches, +got patches:\n%s", tc.reason, diff)
+			}
+			if _, err := n.Delete(context.TODO(), &obj); err != nil {
+				t.Fatalf("\n%s\nDelete(...) after restart: %v", tc.reason, err)
+			}
+		})
+	}
+}
+
+// unknownIDState returns a state of the given type whose id is unknown, as a
+// provider can return when it saves the planned state and then fails.
+func unknownIDState(t *testing.T, ty tftypes.Type) *tfprotov6.DynamicValue {
+	t.Helper()
+	attrs := map[string]tftypes.Value{}
+	for name, at := range ty.(tftypes.Object).AttributeTypes {
+		attrs[name] = tftypes.NewValue(at, nil)
+	}
+	attrs["id"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	attrs["name"] = tftypes.NewValue(tftypes.String, "example")
+	dv, err := tfprotov6.NewDynamicValue(ty, tftypes.NewValue(ty, attrs))
+	if err != nil {
+		t.Fatalf("cannot build a state with an unknown id: %v", err)
+	}
+	return &dv
+}
+
+// trackedStateID returns the id of the Terraform state the given external
+// client's operation tracker holds, or "" if it holds none.
+func trackedStateID(t *testing.T, n *terraformPluginFrameworkExternalClient) string {
+	t.Helper()
+	st := n.opTracker.GetFrameworkTFState()
+	if st == nil {
+		return ""
+	}
+	v, err := st.Unmarshal(n.resourceValueTerraformType)
+	if err != nil {
+		t.Fatalf("cannot unmarshal the tracked state: %v", err)
+	}
+	if v.IsNull() {
+		return ""
+	}
+	m, err := tfValueToGoValue(v)
+	if err != nil {
+		t.Fatalf("cannot convert the tracked state: %v", err)
+	}
+	id, _ := m.(map[string]any)["id"].(string)
+	return id
+}
+
+// privateStateToken is the private state the provider server
+// newPrivateStateCheckingServer returns issues on create.
+const privateStateToken = `{"token":"InNlY3JldCI="}`
+
+// newPrivateStateCheckingServer returns a provider server for the base schema
+// whose resource checks its private state, as some providers do: it issues
+// privateStateToken on create and fails every later read, plan and apply that
+// does not send it back.
+func newPrivateStateCheckingServer(t *testing.T) *mockTPFProviderServer {
+	t.Helper()
+	ty := newBaseSchema().Type().TerraformType(context.TODO())
+	toMap := func(dv *tfprotov6.DynamicValue) map[string]any {
+		if dv == nil {
+			return nil
+		}
+		v, err := dv.Unmarshal(ty)
+		if err != nil || v.IsNull() {
+			return nil
+		}
+		m, err := tfValueToGoValue(v)
+		if err != nil {
+			return nil
+		}
+		return m.(map[string]any)
+	}
+	toDynamic := func(m map[string]any) *tfprotov6.DynamicValue {
+		dv, err := protov6DynamicValueFromMap(m, ty)
+		if err != nil {
+			t.Fatalf("cannot build a dynamic value: %v", err)
+		}
+		return dv
+	}
+	created := func(m map[string]any) bool {
+		id, ok := m["id"].(string)
+		return ok && id != ""
+	}
+	check := func(rpc string, private []byte) []*tfprotov6.Diagnostic {
+		if string(private) == privateStateToken {
+			return nil
+		}
+		return []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityError, Summary: rpc + ": missing private state"}}
+	}
+	return &mockTPFProviderServer{
+		ReadResourceFn: func(_ context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
+			if !created(toMap(req.CurrentState)) {
+				return &tfprotov6.ReadResourceResponse{NewState: toDynamic(nil)}, nil
+			}
+			if d := check("read", req.Private); d != nil {
+				return &tfprotov6.ReadResourceResponse{Diagnostics: d}, nil
+			}
+			return &tfprotov6.ReadResourceResponse{NewState: req.CurrentState, Private: req.Private}, nil
+		},
+		PlanResourceChangeFn: func(_ context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+			if !created(toMap(req.PriorState)) {
+				return &tfprotov6.PlanResourceChangeResponse{PlannedState: req.ProposedNewState, PlannedPrivate: []byte(privateStateToken)}, nil
+			}
+			if d := check("plan", req.PriorPrivate); d != nil {
+				return &tfprotov6.PlanResourceChangeResponse{Diagnostics: d}, nil
+			}
+			return &tfprotov6.PlanResourceChangeResponse{PlannedState: req.PriorState, PlannedPrivate: req.PriorPrivate}, nil
+		},
+		ApplyResourceChangeFn: func(_ context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+			if d := check("apply", req.PlannedPrivate); d != nil {
+				return &tfprotov6.ApplyResourceChangeResponse{Diagnostics: d}, nil
+			}
+			planned := toMap(req.PlannedState)
+			if planned == nil {
+				return &tfprotov6.ApplyResourceChangeResponse{NewState: toDynamic(nil)}, nil
+			}
+			planned["id"] = "example-id"
+			return &tfprotov6.ApplyResourceChangeResponse{NewState: toDynamic(planned), Private: req.PlannedPrivate}, nil
+		},
+	}
+}
+
+// connectTPFWithServer connects a Terraform plugin Framework external client
+// for mg through the given operation tracker store, as a reconcile does, and
+// makes it talk to the given provider server.
+func connectTPFWithServer(t *testing.T, kube client.Client, ots *OperationTrackerStore, cfg *config.Resource, mg xpresource.Managed, srv tfprotov6.ProviderServer) *terraformPluginFrameworkExternalClient {
+	t.Helper()
+	setupFn := func(_ context.Context, _ client.Client, _ xpresource.Managed) (terraform.Setup, error) {
+		return terraform.Setup{FrameworkProvider: &mockTPFProvider{}}, nil
+	}
+	ec, err := NewTerraformPluginFrameworkConnector(kube, setupFn, cfg, ots, WithTerraformPluginFrameworkLogger(logTest)).Connect(context.TODO(), mg)
+	if err != nil {
+		t.Fatalf("cannot connect: %v", err)
+	}
+	n := ec.(*terraformPluginFrameworkExternalClient)
+	n.server = srv
+	return n
+}
+
+// patchedMetadata returns the object metadata the given merge patch changes.
+// Managed resources carry it under "metadata", the fake one inline.
+func patchedMetadata(t *testing.T, p client.Patch, obj client.Object) map[string]any {
+	t.Helper()
+	data, err := p.Data(obj)
+	if err != nil {
+		t.Fatalf("cannot compute the patch: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("cannot decode the patch %s: %v", data, err)
+	}
+	if md, ok := m["metadata"].(map[string]any); ok {
+		return md
+	}
+	return m
 }

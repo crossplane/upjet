@@ -177,6 +177,8 @@ func markAbsentFramework(t *controller.AsyncTracker, ty tftypes.Type) error {
 		return errors.Wrap(err, "cannot construct a null dynamic value for the Terraform state")
 	}
 	t.SetFrameworkTFState(&dv)
+	// A resource that does not exist has no private state either.
+	t.SetFrameworkPrivate(nil)
 	return nil
 }
 

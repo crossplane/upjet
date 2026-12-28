@@ -7,6 +7,7 @@ package controller
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	tfsdk "github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -286,6 +287,67 @@ func TestSetReconstructedFrameworkTFState(t *testing.T) {
 			}
 			if got := tracker.GetFrameworkIdentity(); got != tc.wantIdentityAfterReset {
 				t.Fatalf("unexpected identity after reset: got %v, want %v", got, tc.wantIdentityAfterReset)
+			}
+		})
+	}
+}
+
+func TestSetReconstructedFrameworkTFStateWithPrivate(t *testing.T) {
+	type args struct {
+		initial        *tfprotov6.DynamicValue
+		initialPrivate []byte
+		reconstructed  *tfprotov6.DynamicValue
+		private        []byte
+	}
+	type want struct {
+		private           []byte
+		privateAfterReset []byte
+	}
+	created := newTestIdentityData("created-id").IdentityData
+	reconstructed := newTestIdentityData("reconstructed-id").IdentityData
+	cases := map[string]struct {
+		reason string
+		args   args
+		want   want
+	}{
+		"NilState": {
+			reason: "The private state should be reconstructed with the state, and reset with it.",
+			args:   args{reconstructed: reconstructed, private: []byte("annotation")},
+			want:   want{private: []byte("annotation")},
+		},
+		"NullState": {
+			reason: "A null state's private state should be replaced with the reconstructed one.",
+			args: args{
+				initial:        &tfprotov6.DynamicValue{JSON: []byte("null")},
+				initialPrivate: []byte("stale"),
+				reconstructed:  reconstructed,
+				private:        []byte("annotation"),
+			},
+			want: want{private: []byte("annotation")},
+		},
+		"PreserveAsyncState": {
+			reason: "A private state published with an async operation's state should win over the reconstructed one, and survive a reset.",
+			args: args{
+				initial:        created,
+				initialPrivate: []byte("async"),
+				reconstructed:  reconstructed,
+				private:        []byte("annotation"),
+			},
+			want: want{private: []byte("async"), privateAfterReset: []byte("async")},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tracker := NewAsyncTracker()
+			tracker.SetFrameworkTFState(tc.args.initial)
+			tracker.SetFrameworkPrivate(tc.args.initialPrivate)
+			tracker.SetReconstructedFrameworkTFStateWithPrivate(tc.args.reconstructed, tc.args.private)
+			if diff := cmp.Diff(tc.want.private, tracker.GetFrameworkPrivate()); diff != "" {
+				t.Errorf("\n%s\nSetReconstructedFrameworkTFStateWithPrivate(...): -want private state, +got private state:\n%s", tc.reason, diff)
+			}
+			tracker.ResetReconstructedFrameworkTFState()
+			if diff := cmp.Diff(tc.want.privateAfterReset, tracker.GetFrameworkPrivate()); diff != "" {
+				t.Errorf("\n%s\nResetReconstructedFrameworkTFState(): -want private state, +got private state:\n%s", tc.reason, diff)
 			}
 		})
 	}
