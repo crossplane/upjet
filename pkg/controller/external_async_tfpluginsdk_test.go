@@ -134,6 +134,7 @@ func TestAsyncTerraformPluginSDKObserve(t *testing.T) {
 	cases := map[string]struct {
 		args
 		want
+		markRunning bool
 	}{
 		"NotExists": {
 			args: args{
@@ -175,10 +176,36 @@ func TestAsyncTerraformPluginSDKObserve(t *testing.T) {
 				},
 			},
 		},
+		"RunningOperationObservesCurrentState": {
+			args: args{
+				r: mockResource{
+					RefreshWithoutUpgradeFn: func(ctx context.Context, s *tf.InstanceState, meta interface{}) (*tf.InstanceState, diag.Diagnostics) {
+						return &tf.InstanceState{ID: "example-id", Attributes: map[string]string{"name": "example"}}, nil
+					},
+				},
+				cfg: cfgAsync,
+				obj: newObjAsync(),
+			},
+			want: want{
+				obs: managed.ExternalObservation{
+					ResourceExists:          true,
+					ResourceUpToDate:        true,
+					ResourceLateInitialized: true,
+					ConnectionDetails:       nil,
+					Diff:                    "",
+				},
+			},
+			markRunning: true,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			terraformPluginSDKAsyncExternal := prepareTerraformPluginSDKAsyncExternal(tc.args.r, tc.args.cfg, CallbackFns{})
+			if tc.markRunning {
+				if !terraformPluginSDKAsyncExternal.opTracker.LastOperation.MarkStart("update") {
+					t.Fatal("failed to mark operation as running")
+				}
+			}
 			observation, err := terraformPluginSDKAsyncExternal.Observe(t.Context(), tc.args.obj)
 			if diff := cmp.Diff(tc.want.obs, observation); diff != "" {
 				t.Errorf("\n%s\nObserve(...): -want observation, +got observation:\n", diff)
