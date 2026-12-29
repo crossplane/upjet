@@ -72,6 +72,7 @@ func TestAsyncTerraformPluginFrameworkObserve(t *testing.T) {
 	cases := map[string]struct {
 		testConfiguration
 		want
+		markRunning bool
 	}{
 		"NotExists": {
 			testConfiguration: testConfiguration{
@@ -96,7 +97,7 @@ func TestAsyncTerraformPluginFrameworkObserve(t *testing.T) {
 				},
 			},
 		},
-		"UpToDate": {
+		"UpToDateWhileOperationRunning": {
 			testConfiguration: testConfiguration{
 				r:   newMockBaseTPFResource(),
 				cfg: newBaseUpjetConfig(),
@@ -123,11 +124,17 @@ func TestAsyncTerraformPluginFrameworkObserve(t *testing.T) {
 					Diff:                    "",
 				},
 			},
+			markRunning: true,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			terraformPluginFrameworkAsyncExternal := prepareTerraformPluginFrameworkAsyncExternal(tc.testConfiguration, CallbackFns{})
+			if tc.markRunning {
+				if !terraformPluginFrameworkAsyncExternal.opTracker.LastOperation.MarkStart("update") {
+					t.Fatal("failed to mark operation as running")
+				}
+			}
 			observation, err := terraformPluginFrameworkAsyncExternal.Observe(t.Context(), &tc.testConfiguration.obj)
 			if diff := cmp.Diff(tc.want.obs, observation); diff != "" {
 				t.Errorf("\n%s\nObserve(...): -want observation, +got observation:\n", diff)

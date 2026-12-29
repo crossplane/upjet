@@ -114,12 +114,15 @@ type terraformPluginFrameworkAsyncExternalClient struct {
 }
 
 func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Context, mg xpresource.Managed) (managed.ExternalObservation, error) {
-	if n.opTracker.LastOperation.IsRunning() {
-		n.logger.WithValues("opType", n.opTracker.LastOperation.Type).Debug("ongoing async operation")
-		return managed.ExternalObservation{
-			ResourceExists:   true,
-			ResourceUpToDate: true,
-		}, nil
+	// Observe the current external state even while an async operation is
+	// running, so the managed resource's status reflects progress (e.g. an
+	// EKS cluster moving to UPDATING). The tracked operation is left
+	// untouched and the result is reported as up to date, so the reconciler
+	// does not start a competing Create/Update while the async operation
+	// is still in flight.
+	running := n.opTracker.LastOperation.IsRunning()
+	if running {
+		n.logger.WithValues("opType", n.opTracker.LastOperation.Type).Debug("ongoing async operation, observing current state")
 	}
 
 	// When observing for the first time, just after an async create
@@ -164,9 +167,19 @@ func (n *terraformPluginFrameworkAsyncExternalClient) Observe(ctx context.Contex
 			}, nil
 		}
 	}
-	n.opTracker.LastOperation.Clear(true)
+	if !running {
+		n.opTracker.LastOperation.Clear(true)
+	}
 
 	o, err := n.terraformPluginFrameworkExternalClient.Observe(ctx, mg)
+	if running {
+		if err != nil {
+			return o, err
+		}
+		o.ResourceExists = true
+		o.ResourceUpToDate = true
+		return o, nil
+	}
 	// clear any previously reported LastAsyncOperation error condition here,
 	// because there are no pending updates on the existing resource and it's
 	// not scheduled to be deleted.
