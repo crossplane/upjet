@@ -95,6 +95,7 @@ func (cg *CRDGenerator) Generate(cfg *config.Resource) (string, error) {
 		"Path":               cfg.Path,
 		"Scope":              string(cg.Scope),
 	}
+	crdMap["ImmutableFieldsAnnotations"] = immutableFieldsMarkers(cfg.Version, gen)
 
 	// Add deprecation information if this version is deprecated
 	if deprecation, isDeprecated := cfg.IsVersionDeprecated(cfg.Version); isDeprecated {
@@ -189,4 +190,26 @@ func buildDeprecationNotice(version string, deprecation config.VersionDeprecatio
 	notice.WriteString(".")
 
 	return notice.String()
+}
+
+// immutableFieldsMarkers returns the kubebuilder markers that record the
+// immutable spec.forProvider fields of the given CRD version in the CRD's
+// annotations, one annotation per kind of immutability, or "" if there are
+// none. The annotation keys carry the version because controller-gen
+// writes the markers of every version of a kind into the same CRD.
+func immutableFieldsMarkers(version string, gen tjtypes.Generated) string {
+	var b strings.Builder
+	for _, a := range []struct {
+		key   string
+		paths []string
+	}{
+		{key: config.AnnotationKeyImmutableFields, paths: gen.ImmutableFields},
+		{key: config.AnnotationKeyConditionallyImmutableFields, paths: gen.ConditionallyImmutableFields},
+	} {
+		if len(a.paths) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "\n// +kubebuilder:metadata:annotations=%q", a.key+"."+version+"="+strings.Join(a.paths, ","))
+	}
+	return b.String()
 }
