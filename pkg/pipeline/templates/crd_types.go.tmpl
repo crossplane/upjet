@@ -16,9 +16,9 @@ import (
 // {{ .CRD.Kind }}Spec defines the desired state of {{ .CRD.Kind }}
 type {{ .CRD.Kind }}Spec struct {
   {{- if (eq .CRD.Scope "Namespaced") }}
-	{{ .XPV2CommonAPIsPackageAlias }}ManagedResourceSpec `json:",inline"`
+	{{ .XPCoreAPIsPackageAlias }}ManagedResourceSpec `json:",inline"`
   {{- else }}
-	{{ .XPCommonAPIsPackageAlias }}ClusterManagedResourceSpec `json:",inline"`
+	{{ .XPCoreAPIsPackageAlias }}ClusterManagedResourceSpec `json:",inline"`
   {{- end }}
 	ForProvider       {{ .CRD.ForProviderType }} `json:"forProvider"`
 	// THIS IS A BETA FIELD. It will be honored
@@ -36,7 +36,7 @@ type {{ .CRD.Kind }}Spec struct {
 
 // {{ .CRD.Kind }}Status defines the observed state of {{ .CRD.Kind }}.
 type {{ .CRD.Kind }}Status struct {
-	{{ .XPCommonAPIsPackageAlias }}ManagedResourceStatus `json:",inline"`
+	{{ .XPCoreAPIsPackageAlias }}ManagedResourceStatus `json:",inline"`
 	AtProvider          {{ .CRD.AtProviderType }} `json:"atProvider,omitempty"`
 }
 

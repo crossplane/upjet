@@ -124,8 +124,7 @@ func (cg *CRDGenerator) Generate(cfg *config.Resource) (string, error) {
 		"Provider": map[string]string{
 			"ShortName": cg.ProviderShortName,
 		},
-		"XPCommonAPIsPackageAlias":   file.Imports.UsePackage(tjtypes.PackagePathXPCommonAPIs),
-		"XPV2CommonAPIsPackageAlias": file.Imports.UsePackage(tjtypes.PackagePathXPV2CommonAPIs),
+		"XPCoreAPIsPackageAlias": file.Imports.UsePackage(tjtypes.PackagePathXPCoreAPIs),
 	}
 	if cfg.MetaResource != nil {
 		// remove sentences with the `terraform` keyword in them
