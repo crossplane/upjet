@@ -21,15 +21,20 @@ import (
 
 func TestTransformFieldsSecretRefName(t *testing.T) {
 	r := config.DefaultResource("test_resource", &schema.Resource{Schema: map[string]*schema.Schema{
-		"admin_password":       {Type: schema.TypeString, Required: true, Sensitive: true},
-		"gcp_json_credentials": {Type: schema.TypeString, Required: true, Sensitive: true},
+		"admin_password": {Type: schema.TypeString, Required: true, Sensitive: true},
+		"gcp_json_credentials": {
+			Type:        schema.TypeString,
+			Required:    true,
+			Sensitive:   true,
+			Description: "+upjet:crd:field:JSONTag=gcpJsonCredentialsSecretRef,omitempty",
+		},
 	}}, nil, nil)
 	params := map[string]any{"admin_password": "secret", "gcp_json_credentials": "secret"}
 
 	transformFields(r, params, nil, "", true, "")
 
 	ref := map[string]any{"name": "example-secret", "key": "example-key"}
-	want := map[string]any{"adminPasswordSecretRef": ref, "gcpjsonCredentialsSecretRef": ref}
+	want := map[string]any{"adminPasswordSecretRef": ref, "gcpJsonCredentialsSecretRef": ref}
 	if diff := cmp.Diff(want, params); diff != "" {
 		t.Errorf("transformFields(...): -want, +got:\n%s", diff)
 	}

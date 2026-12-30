@@ -24,6 +24,7 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/registry/reference"
 	"github.com/crossplane/upjet/v2/pkg/resource/json"
 	tjtypes "github.com/crossplane/upjet/v2/pkg/types"
+	"github.com/crossplane/upjet/v2/pkg/types/comments"
 	"github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 	"github.com/crossplane/upjet/v2/pkg/types/name"
 )
@@ -318,8 +319,13 @@ func transformFields(r *config.Resource, params map[string]any, omittedFields []
 			if !localSecretRefs {
 				ref["namespace"] = namespace
 			}
-			// Same conversion as the JSON tag of the generated field.
-			params[name.NewFromCamel(fn.Camel+"SecretRef").LowerCamelComputed] = getRefField(v, ref)
+			secretRefName := name.NewFromCamel(fn.Camel + "SecretRef").LowerCamelComputed
+			if fieldComment, err := comments.New(sch.Description); err == nil && fieldComment.UpjetOptions.FieldJSONTag != nil {
+				if override := fieldComment.UpjetOptions.FieldJSONTag.Name(); override != "" {
+					secretRefName = override
+				}
+			}
+			params[secretRefName] = getRefField(v, ref)
 		case r.References[fieldPath] != config.Reference{}:
 			switch v.(type) {
 			case []any:
