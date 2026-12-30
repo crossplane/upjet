@@ -19,6 +19,27 @@ import (
 	"github.com/crossplane/upjet/v2/pkg/types/conversion/tfjson"
 )
 
+func TestTransformFieldsSecretRefName(t *testing.T) {
+	r := config.DefaultResource("test_resource", &schema.Resource{Schema: map[string]*schema.Schema{
+		"admin_password": {Type: schema.TypeString, Required: true, Sensitive: true},
+		"gcp_json_credentials": {
+			Type:        schema.TypeString,
+			Required:    true,
+			Sensitive:   true,
+			Description: "+upjet:crd:field:JSONTag=gcpJsonCredentialsSecretRef,omitempty",
+		},
+	}}, nil, nil)
+	params := map[string]any{"admin_password": "secret", "gcp_json_credentials": "secret"}
+
+	transformFields(r, params, nil, "", true, "")
+
+	ref := map[string]any{"name": "example-secret", "key": "example-key"}
+	want := map[string]any{"adminPasswordSecretRef": ref, "gcpJsonCredentialsSecretRef": ref}
+	if diff := cmp.Diff(want, params); diff != "" {
+		t.Errorf("transformFields(...): -want, +got:\n%s", diff)
+	}
+}
+
 func TestFlattenSchemaTypeObjects(t *testing.T) {
 	objectSchema := func(fields map[string]*schema.Schema) *schema.Schema {
 		return &schema.Schema{

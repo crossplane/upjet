@@ -874,6 +874,122 @@ func TestBuild(t *testing.T) {
 	}
 }
 
+func TestSensitiveFieldPathsMatchJSONTags(t *testing.T) {
+	cfg := &config.Resource{
+		Name: "test_resource",
+		TerraformResource: &schema.Resource{
+			Schema: map[string]*schema.Schema{
+				"gcp_storage_config": {
+					Type:     schema.TypeList,
+					Optional: true,
+					Elem: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"gcp_json_credentials": {
+								Type:      schema.TypeString,
+								Optional:  true,
+								Sensitive: true,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	got, err := NewBuilder(types.NewPackage("example", ""), CRDScopeCluster).Build(cfg)
+	if err != nil {
+		t.Fatalf("Build(...): unexpected error: %v", err)
+	}
+
+	const wantPath = "gcpStorageConfig[*].gcpjsonCredentialsSecretRef"
+	fieldPaths := cfg.Sensitive.GetFieldPaths()
+	if diff := cmp.Diff(wantPath, fieldPaths["gcp_storage_config[*].gcp_json_credentials"]); diff != "" {
+		t.Errorf("sensitive field path mismatch (-want +got):\n%s", diff)
+	}
+	nestedParameters := nestedParametersType(t, got.Types, "GCPStorageConfigParameters")
+	const wantTag = `json:\"gcpjsonCredentialsSecretRef,omitempty\"` // Obj().String() escapes tag quotes
+	if !strings.Contains(nestedParameters, wantTag) {
+		t.Errorf("generated nested parameters do not use the JSON tag matching the connection mapping, want %s in: %s", wantTag, nestedParameters)
+	}
+}
+
+func TestSensitiveFieldPathsHonorJSONTagOverride(t *testing.T) {
+	cfg := &config.Resource{
+		Name: "test_resource",
+		TerraformResource: &schema.Resource{
+			Schema: map[string]*schema.Schema{
+				"gcp_storage_config": {
+					Type:     schema.TypeList,
+					Optional: true,
+					Elem: &schema.Resource{
+						Schema: map[string]*schema.Schema{
+							"gcp_json_credentials": {
+								Type:        schema.TypeString,
+								Optional:    true,
+								Sensitive:   true,
+								Description: "+upjet:crd:field:JSONTag=gcpJsonCredentialsSecretRef,omitempty",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	got, err := NewBuilder(types.NewPackage("example", ""), CRDScopeCluster).Build(cfg)
+	if err != nil {
+		t.Fatalf("Build(...): unexpected error: %v", err)
+	}
+
+	const wantPath = "gcpStorageConfig[*].gcpJsonCredentialsSecretRef"
+	if diff := cmp.Diff(wantPath, cfg.Sensitive.GetFieldPaths()["gcp_storage_config[*].gcp_json_credentials"]); diff != "" {
+		t.Errorf("sensitive field path mismatch (-want +got):\n%s", diff)
+	}
+	nestedParameters := nestedParametersType(t, got.Types, "GCPStorageConfigParameters")
+	const wantTag = `json:\"gcpJsonCredentialsSecretRef,omitempty\"`
+	if !strings.Contains(nestedParameters, wantTag) {
+		t.Errorf("generated nested parameters do not use the overridden JSON tag, want %s in: %s", wantTag, nestedParameters)
+	}
+}
+
+// nestedParametersType returns the description of the named generated type,
+// failing the test if the type was not generated.
+func nestedParametersType(t *testing.T, typs []*types.Named, name string) string {
+	t.Helper()
+	for _, typ := range typs {
+		if typ.Obj().Name() == name {
+			return typ.Obj().String()
+		}
+	}
+	t.Fatalf("generated types do not contain %q", name)
+	return ""
+}
+
+func TestSensitiveListFieldPathsMatchJSONTags(t *testing.T) {
+	cfg := &config.Resource{
+		Name: "test_resource",
+		TerraformResource: &schema.Resource{
+			Schema: map[string]*schema.Schema{
+				"credentials": {
+					Type:      schema.TypeList,
+					Optional:  true,
+					Sensitive: true,
+					Elem:      &schema.Schema{Type: schema.TypeString},
+				},
+			},
+		},
+	}
+
+	if _, err := NewBuilder(types.NewPackage("example", ""), CRDScopeCluster).Build(cfg); err != nil {
+		t.Fatalf("Build(...): unexpected error: %v", err)
+	}
+
+	const wantPath = "credentialsSecretRef[*]"
+	if diff := cmp.Diff(wantPath, cfg.Sensitive.GetFieldPaths()["credentials[*]"]); diff != "" {
+		t.Errorf("sensitive list field path mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestBuildFieldTypeOverride(t *testing.T) {
 	type want struct {
 		forProvider  string
